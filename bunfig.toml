@@ -1,0 +1,14 @@
+[install]
+# Supply-chain hardening: a published version must be at least 7 days old before
+# Bun will resolve it (7 * 24 * 60 * 60 = 604800 seconds). Only affects
+# resolution (adding/updating deps); `--frozen-lockfile` installs are unaffected.
+minimumReleaseAge = 604800
+
+# Exempt our own freshly-published internal packages so a deploy that depends on
+# a @sprqvntrs release is not blocked for a week after publishing it.
+minimumReleaseAgeExcludes = ["@sprqvntrs/*"]
+
+[run]
+# Run package.json scripts and bin shebangs with Bun instead of falling back to
+# Node.js, keeping local dev behavior identical to the oven/bun container.
+bun = true

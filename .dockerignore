@@ -2,3 +2,12 @@
 build
 node_modules
 README.md
+.git
+.env
+.env.*
+tests
+.claude
+.adr
+.githooks
+*.log
+*.pgsql

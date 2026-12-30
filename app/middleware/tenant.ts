@@ -22,7 +22,7 @@ export const tenantMiddleware: MiddlewareFunction = async ({ context, params }) 
   const { orgSlug } = params;
 
   if (!orgSlug) {
-    throw redirect('/select-org');
+    throw redirect('/dashboard');
   }
 
   // Superadmins can access any organization
@@ -32,7 +32,7 @@ export const tenantMiddleware: MiddlewareFunction = async ({ context, params }) 
     });
 
     if (!org) {
-      throw redirect('/select-org');
+      throw redirect('/dashboard');
     }
 
     const tenantCtx: TenantContextValue = {
@@ -66,7 +66,7 @@ export const tenantMiddleware: MiddlewareFunction = async ({ context, params }) 
 
   if (!membership) {
     // User is not a member of this organization
-    throw redirect('/select-org');
+    throw redirect('/dashboard');
   }
 
   // `organization_members.role` is a plain text column; unknown values fall
@@ -122,7 +122,7 @@ export function requireOrgPermission(
     const hasAll = requiredPermissions.every((p) => tenant.permissions.includes(p));
 
     if (!hasAll) {
-      throw redirect(`/org/${tenant.orgSlug}/dashboard`);
+      throw redirect(`/org/${tenant.orgSlug}/playgrounds`);
     }
   };
 }
@@ -145,7 +145,7 @@ export function requireOrgRole(...allowedRoles: OrgRole[]): MiddlewareFunction {
     }
 
     if (!allowedRoles.includes(tenant.orgRole)) {
-      throw redirect(`/org/${tenant.orgSlug}/dashboard`);
+      throw redirect(`/org/${tenant.orgSlug}/playgrounds`);
     }
   };
 }

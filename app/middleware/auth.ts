@@ -6,6 +6,22 @@ import { db } from '#drizzle/db';
 import { users } from '#drizzle/schema';
 import { eq } from 'drizzle-orm';
 
+function buildLoginRedirectUrl(request: Request): string {
+  const url = new URL(request.url);
+  const target = `${url.pathname}${url.search}`;
+  if (
+    target.startsWith('/') &&
+    !target.startsWith('//') &&
+    !target.startsWith('/\\') &&
+    target !== '/' &&
+    target !== '/login' &&
+    target !== '/logout'
+  ) {
+    return `/login?redirectTo=${encodeURIComponent(target)}`;
+  }
+  return '/login';
+}
+
 /**
  * Authentication middleware that runs before route loaders/actions
  * Validates session and provides user context to routes
@@ -15,7 +31,7 @@ export const authMiddleware: MiddlewareFunction = async ({ request, context }) =
   const sessionUser = session.get('user');
 
   if (!sessionUser) {
-    throw redirect('/login');
+    throw redirect(buildLoginRedirectUrl(request));
   }
 
   // Verify user still exists and is not deactivated
@@ -24,7 +40,7 @@ export const authMiddleware: MiddlewareFunction = async ({ request, context }) =
   });
 
   if (!dbUser || dbUser.deactivated) {
-    throw redirect('/login', {
+    throw redirect(buildLoginRedirectUrl(request), {
       headers: { 'Set-Cookie': await sessionStorage.destroySession(session) },
     });
   }
@@ -48,6 +64,6 @@ export const superadminMiddleware: MiddlewareFunction = async ({ context }) => {
   const user = context.get(userContext);
 
   if (!user?.isSuperadmin) {
-    throw redirect('/select-org');
+    throw redirect('/dashboard');
   }
 };

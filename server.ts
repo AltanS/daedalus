@@ -14,6 +14,7 @@ import {
   createHostAndPreviewMiddleware,
   createPreviewUpgradeHandler,
 } from '#app/lib/preview-server.server';
+import { checkHubCsrf } from '#app/lib/playground-security.server';
 import { CONFIG } from '#app/config';
 
 const { logger, logServerStart, logShutdown, logServerClosed } = createServerLogger({
@@ -75,6 +76,29 @@ const httpLogger = createHttpLogger({
 app.use(httpLogger);
 app.use(apiJsonMiddleware);
 
+// Enforce same-origin checks on state-changing hub requests so preview
+// subdomains (`same-site`, cross-origin) cannot submit forms with hub cookies.
+app.use((req, res, next) => {
+  const csrf = checkHubCsrf({
+    method: req.method,
+    path: req.path,
+    secFetchSite: req.get('sec-fetch-site'),
+    origin: req.get('origin'),
+    referer: req.get('referer'),
+    appUrl: CONFIG.app.url,
+    allowLoopbackAliases: CONFIG.app.isDevelopment,
+  });
+  if (!csrf.ok) {
+    if (req.headers.accept?.includes('application/json')) {
+      res.status(403).json({ error: csrf.reason, code: '403' });
+      return;
+    }
+    res.status(403).type('text/plain').send(`Forbidden: ${csrf.reason}\n`);
+    return;
+  }
+  next();
+});
+
 mountMcpServer(app, { server: createDaedalusMcpServer() });
 
 app.use(express.static('build/client', { maxAge: '1h' }));
@@ -90,12 +114,12 @@ function resolveListenHost(env: NodeJS.ProcessEnv): string | undefined {
   return '127.0.0.1';
 }
 
-const port = process.env.PORT || 3000;
+const port = CONFIG.server.port;
 const host = resolveListenHost(process.env);
 const onListening = (): void => {
-  logServerStart(Number(port), { url: `http://${host ?? 'localhost'}:${port}` });
+  logServerStart(port, { url: `http://${host ?? 'localhost'}:${port}` });
 };
-const server = host ? app.listen(Number(port), host, onListening) : app.listen(port, onListening);
+const server = host ? app.listen(port, host, onListening) : app.listen(port, onListening);
 
 // WebSocket upgrade handler for proxied live apps on preview subdomains.
 server.on('upgrade', createPreviewUpgradeHandler(CONFIG.app.isDevelopment));
@@ -118,20 +142,25 @@ async function gracefulShutdown(signal: string) {
   }, FORCE_EXIT_TIMEOUT_MS);
   forceExitTimer.unref();
 
+  let drainTimer: NodeJS.Timeout | undefined;
   try {
     // Close active proxied WebSocket/HTTP sockets first so server.close drains promptly.
     closeActiveProxySockets();
 
-    await new Promise<void>((resolve, reject) => {
+    const closePromise = new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
     server.closeIdleConnections();
 
-    const drainTimer = setTimeout(() => {
+    drainTimer = setTimeout(() => {
       logger.warn('Forcing remaining connections closed');
       server.closeAllConnections();
     }, CONNECTION_DRAIN_TIMEOUT_MS);
     drainTimer.unref();
+
+    await closePromise;
+    clearTimeout(drainTimer);
+    drainTimer = undefined;
 
     await stopOrchestrator();
 
@@ -141,10 +170,10 @@ async function gracefulShutdown(signal: string) {
 
     await closePool();
 
-    clearTimeout(drainTimer);
     logServerClosed();
     process.exit(0);
   } catch (err) {
+    if (drainTimer) clearTimeout(drainTimer);
     logger.error('Error during shutdown', { error: err instanceof Error ? err : String(err) });
     reportError(err, { source: 'server-shutdown' });
     process.exit(1);

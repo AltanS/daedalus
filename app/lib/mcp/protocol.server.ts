@@ -110,17 +110,20 @@ export interface McpToolContext<TCaller> {
   readonly taskRequest?: McpTaskRequest;
 }
 
+export type McpTaskResultOutcome =
+  | { readonly state: 'ready'; readonly result: McpToolResult }
+  | { readonly state: 'pending'; readonly task: McpTaskRecord }
+  | { readonly state: 'not_found' };
+
+export type McpCancelTaskOutcome =
+  | { readonly state: 'cancelled'; readonly task: McpTaskRecord }
+  | { readonly state: 'terminal'; readonly task: McpTaskRecord }
+  | { readonly state: 'not_found' };
+
 export interface McpTaskStore<TCaller> {
   readonly getTask: (taskId: string, caller: TCaller) => Promise<McpTaskRecord | null>;
-  readonly getTaskResult: (
-    taskId: string,
-    caller: TCaller,
-  ) => Promise<
-    | { readonly state: 'ready'; readonly result: McpToolResult }
-    | { readonly state: 'pending'; readonly task: McpTaskRecord }
-    | { readonly state: 'not_found' }
-  >;
-  readonly cancelTask: (taskId: string, caller: TCaller) => Promise<McpTaskRecord | null>;
+  readonly getTaskResult: (taskId: string, caller: TCaller) => Promise<McpTaskResultOutcome>;
+  readonly cancelTask: (taskId: string, caller: TCaller) => Promise<McpCancelTaskOutcome>;
 }
 
 export interface McpToolSpec<TInput, TCaller> {
@@ -391,11 +394,30 @@ function serializeToolResult(result: McpToolResult): JsonObject {
   return out;
 }
 
-function parseTaskRequest(value: JsonValue | undefined): McpTaskRequest | undefined {
-  const obj = asJsonObject(value);
-  if (obj === undefined) return undefined;
-  const ttlParsed = z.number().int().positive().safeParse(obj.ttl);
-  return ttlParsed.success ? { ttl: ttlParsed.data } : {};
+const mcpTaskRequestSchema = z.strictObject({
+  ttl: z.number().int().positive().optional(),
+});
+
+type ParsedTaskParam =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'valid'; readonly request: McpTaskRequest }
+  | { readonly kind: 'invalid'; readonly message: string };
+
+function parseTaskParam(value: JsonValue | undefined): ParsedTaskParam {
+  if (value === undefined) {
+    return { kind: 'absent' };
+  }
+  const parsed = mcpTaskRequestSchema.safeParse(value);
+  if (!parsed.success) {
+    return {
+      kind: 'invalid',
+      message: `Invalid task parameters: ${z.prettifyError(parsed.error)}`,
+    };
+  }
+  return {
+    kind: 'valid',
+    request: parsed.data.ttl !== undefined ? { ttl: parsed.data.ttl } : {},
+  };
 }
 
 function validateModernRequest(
@@ -608,17 +630,44 @@ export async function handleMcpMessage<TCaller>(
         };
       }
 
-      const taskRequest = parseTaskRequest(params.task);
-      if (taskRequest !== undefined && tool.execution?.taskSupport !== 'optional' && tool.execution?.taskSupport !== 'required') {
+      const parsedTask = parseTaskParam(params.task);
+      if (parsedTask.kind === 'invalid') {
+        return {
+          status: 200,
+          body: rpcError(id, MCP_RPC_ERROR.invalidParams, parsedTask.message),
+        };
+      }
+
+      const taskSupport = tool.execution?.taskSupport ?? 'forbidden';
+      if (parsedTask.kind === 'valid') {
+        if (!server.taskStore) {
+          return {
+            status: 200,
+            body: rpcError(id, MCP_RPC_ERROR.invalidParams, 'Tasks are not enabled on this server'),
+          };
+        }
+        if (taskSupport !== 'optional' && taskSupport !== 'required') {
+          return {
+            status: 200,
+            body: rpcError(
+              id,
+              MCP_RPC_ERROR.invalidParams,
+              `Tool "${tool.name}" does not support task execution`,
+            ),
+          };
+        }
+      } else if (taskSupport === 'required') {
         return {
           status: 200,
           body: rpcError(
             id,
             MCP_RPC_ERROR.invalidParams,
-            `Tool "${tool.name}" does not support task execution`,
+            `Tool "${tool.name}" requires task execution (pass params.task)`,
           ),
         };
       }
+
+      const taskRequest = parsedTask.kind === 'valid' ? parsedTask.request : undefined;
 
       try {
         const outcome = await tool.execute(args, {
@@ -661,11 +710,19 @@ export async function handleMcpMessage<TCaller>(
       if (!taskId) {
         return { status: 200, body: rpcError(id, MCP_RPC_ERROR.invalidParams, 'taskId is required') };
       }
-      const task = await server.taskStore.getTask(taskId, caller);
+      let task: McpTaskRecord | null;
+      try {
+        task = await server.taskStore.getTask(taskId, caller);
+      } catch {
+        return {
+          status: 200,
+          body: rpcError(id, MCP_RPC_ERROR.server, 'Failed to fetch task status'),
+        };
+      }
       if (!task) {
         return { status: 200, body: rpcError(id, MCP_RPC_ERROR.invalidParams, `Unknown task: ${taskId}`) };
       }
-      return { status: 200, body: rpcResult(id, serializeTask(task)) };
+      return completeResponse(id, era, serializeTask(task));
     }
 
     case 'tasks/result': {
@@ -676,7 +733,15 @@ export async function handleMcpMessage<TCaller>(
       if (!taskId) {
         return { status: 200, body: rpcError(id, MCP_RPC_ERROR.invalidParams, 'taskId is required') };
       }
-      const outcome = await server.taskStore.getTaskResult(taskId, caller);
+      let outcome: McpTaskResultOutcome;
+      try {
+        outcome = await server.taskStore.getTaskResult(taskId, caller);
+      } catch {
+        return {
+          status: 200,
+          body: rpcError(id, MCP_RPC_ERROR.server, 'Failed to fetch task result'),
+        };
+      }
       if (outcome.state === 'not_found') {
         return { status: 200, body: rpcError(id, MCP_RPC_ERROR.invalidParams, `Unknown task: ${taskId}`) };
       }
@@ -690,7 +755,7 @@ export async function handleMcpMessage<TCaller>(
           ),
         };
       }
-      return { status: 200, body: rpcResult(id, serializeToolResult(outcome.result)) };
+      return completeResponse(id, era, serializeToolResult(outcome.result));
     }
 
     case 'tasks/cancel': {
@@ -701,11 +766,29 @@ export async function handleMcpMessage<TCaller>(
       if (!taskId) {
         return { status: 200, body: rpcError(id, MCP_RPC_ERROR.invalidParams, 'taskId is required') };
       }
-      const task = await server.taskStore.cancelTask(taskId, caller);
-      if (!task) {
+      let outcome: McpCancelTaskOutcome;
+      try {
+        outcome = await server.taskStore.cancelTask(taskId, caller);
+      } catch {
+        return {
+          status: 200,
+          body: rpcError(id, MCP_RPC_ERROR.server, 'Failed to cancel task'),
+        };
+      }
+      if (outcome.state === 'not_found') {
         return { status: 200, body: rpcError(id, MCP_RPC_ERROR.invalidParams, `Unknown task: ${taskId}`) };
       }
-      return { status: 200, body: rpcResult(id, serializeTask(task)) };
+      if (outcome.state === 'terminal') {
+        return {
+          status: 200,
+          body: rpcError(
+            id,
+            MCP_RPC_ERROR.invalidParams,
+            `Cannot cancel terminal task ${taskId} (${outcome.task.status})`,
+          ),
+        };
+      }
+      return completeResponse(id, era, serializeTask(outcome.task));
     }
 
     default: {

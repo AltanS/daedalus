@@ -3,7 +3,7 @@
  * Standalone MCP stdio & config entrypoint (`bun run mcp`).
  *
  * Intentionally avoids importing `#drizzle/db` at module load so
- * `--print-config` and `--remote` / `FACTORY_MCP_URL` proxy mode work on any
+ * `--print-config` and `--remote` / `DAEDALUS_MCP_URL` proxy mode work on any
  * workstation without a local PostgreSQL instance.
  */
 
@@ -29,22 +29,34 @@ async function main(): Promise<void> {
     )
     .option('--http', 'Use direct Streamable HTTP config with --print-config')
     .option('--remote <url>', 'Target server base URL (proxies stdio JSON-RPC to /api/mcp)')
-    .option('--prod', 'Shorthand for --remote=$FACTORY_PROD_URL')
+    .option('--prod', 'Shorthand for --remote=$DAEDALUS_PROD_URL')
     .option('--url <url>', 'Alias for --remote (also used by --print-config --http)')
     .option('--org <slug>', 'Organization slug for local in-process stdio mode')
-    .option('--token <key>', 'API key (overrides FACTORY_API_KEY env var)')
+    .option('--token <key>', 'API key (overrides DAEDALUS_API_KEY env var)')
     .option('--token-file <path>', 'Read API key from the first line of a file (remote mode)')
     .option('--no-superadmin', 'Disable superadmin tools in local in-process stdio mode')
     .option('--server-name <name>', 'MCP server key name in --print-config', 'daedalus')
     .action(async (opts: McpCommandOptions & { remote?: string; prod?: boolean; token?: string }) => {
-      const usedLocalDb = await runMcpCommand(opts, {
-        remote: opts.remote,
-        prod: opts.prod,
-        token: opts.token,
-      });
-      if (usedLocalDb) {
-        const { closePool } = await import('#drizzle/db');
-        await closePool();
+      let usedLocalDb = false;
+      try {
+        await runMcpCommand(
+          opts,
+          {
+            remote: opts.remote,
+            prod: opts.prod,
+            token: opts.token,
+          },
+          {
+            onLocalDbUsed: () => {
+              usedLocalDb = true;
+            },
+          },
+        );
+      } finally {
+        if (usedLocalDb) {
+          const { closePool } = await import('#drizzle/db');
+          await closePool();
+        }
       }
     });
 

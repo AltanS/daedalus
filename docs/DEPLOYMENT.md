@@ -28,8 +28,23 @@ PREVIEW_BASE_DOMAIN=daedalus.tailnet.example
 TRUST_PROXY=1
 ALLOW_LOOPBACK_PROXY_TARGETS=false
 SESSION_SECRET=<32+ random bytes>
+DB_HOST=postgres
+DB_PORT=5432
+DB_USER=postgres
+DB_PASSWORD=<strong password>
+DB_NAME=daedalus
+DB_SSL=false
 ```
 
-## 4. Tailnet Reachability for Live Servers
+## 4. Background Worker Process
 
-For `register_live_app` proxying to work, the container running Daedalus must be able to reach fleet machines on `100.64.0.0/10` (for example, via host networking or a Docker network with a route to the host's Tailscale interface). Verify reachability before registering live dev servers from remote machines.
+Run `bun run worker` as a companion process (or separate container built from the same image) alongside the web server (`sh scripts/start.sh`). The worker runs two hourly pg-boss scheduled jobs:
+
+- `daedalus-check-live-playgrounds`: probes registered live servers and refreshes `online` / `offline` health status.
+- `daedalus-expire-playgrounds`: archives expired playgrounds (unless marked **Keep Forever**) and purges HTML from revisions archived longer than `ARCHIVE_PURGE_DAYS` while keeping retired slug tombstones.
+
+Give the worker the same `DB_*` and Daedalus environment variables as the web server, plus tailnet reachability so it can probe live fleet servers.
+
+## 5. Tailnet Reachability for Live Servers
+
+For `register_live_app` proxying and worker health checks to work, the containers running Daedalus web and worker must be able to reach fleet machines on `100.64.0.0/10` (for example, via host networking or a Docker network with a route to the host's Tailscale interface). Verify reachability before registering live dev servers from remote machines.

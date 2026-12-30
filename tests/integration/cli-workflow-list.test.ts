@@ -20,7 +20,7 @@ describe('cli workflow list', () => {
       ['cli/index.ts', '--remote', REMOTE_URL, 'workflow', 'list', '--format=json'],
       {
         encoding: 'utf8',
-        env: { ...process.env, FACTORY_API_KEY: TEST_API_KEY },
+        env: { ...process.env, DAEDALUS_API_KEY: TEST_API_KEY },
         cwd: PROJECT_ROOT,
         timeout: 15000,
       },

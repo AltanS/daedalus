@@ -5,28 +5,32 @@
  */
 
 import type { Route } from './+types/index';
-import { Form, Link, useSearchParams } from 'react-router';
+import { Form, Link, data, useFetcher, useSearchParams } from 'react-router';
 import {
   Bookmark,
-  CheckCircle2,
-  Clock,
   ExternalLink,
   FileCode2,
-  Globe,
+  Loader2,
   MessageSquare,
   Search,
   Server,
-  AlertCircle,
 } from 'lucide-react';
 import { CONFIG } from '#app/config';
 import { buildPlaygroundUrls } from '#app/lib/playground-security.server';
 import { getTenant } from '#app/middleware/tenant';
 import {
-  archivePlayground,
+  PlaygroundError,
   listPlaygrounds,
   listProjects,
   setPlaygroundKeepForever,
 } from '#app/models/playgrounds.server';
+import { OrgPermission } from '#app/types/permissions';
+import {
+  CopyLinkButton,
+  LiveHealthBadge,
+  ReviewStatusBadge,
+  formatRelativeTime,
+} from '#app/components/playground-badges';
 import { RouteErrorBoundary } from '#app/components/route-error-boundary';
 import { Badge } from '#app/components/ui/badge';
 import { Button } from '#app/components/ui/button';
@@ -37,6 +41,10 @@ export { RouteErrorBoundary as ErrorBoundary };
 export const handle = {
   title: 'Playgrounds',
 };
+
+export function meta() {
+  return [{ title: 'Playgrounds | Daedalus' }];
+}
 
 export async function loader({ request, params, context }: Route.LoaderArgs) {
   const tenant = getTenant(context);
@@ -51,7 +59,7 @@ export async function loader({ request, params, context }: Route.LoaderArgs) {
     kind: tab === 'static' ? ('static' as const) : tab === 'live' ? ('live' as const) : undefined,
     waitingReview: tab === 'review' ? true : undefined,
     keepForever: tab === 'kept' ? true : undefined,
-    includeArchived: tab === 'archived',
+    archivedOnly: tab === 'archived',
     project,
     search,
     limit: 100,
@@ -65,6 +73,9 @@ export async function loader({ request, params, context }: Route.LoaderArgs) {
   const filteredRows =
     tab === 'archived' ? rows.filter((row) => row.archivedAt !== null) : rows;
 
+  const canWrite =
+    tenant.isSuperadmin || tenant.permissions.includes(OrgPermission.PLAYGROUNDS_WRITE);
+
   return {
     orgSlug,
     tab,
@@ -72,6 +83,7 @@ export async function loader({ request, params, context }: Route.LoaderArgs) {
     search: search ?? '',
     projects,
     total,
+    canWrite,
     playgrounds: filteredRows.map((row) => {
       const urls = buildPlaygroundUrls({
         appUrl: CONFIG.app.url,
@@ -105,62 +117,36 @@ export async function loader({ request, params, context }: Route.LoaderArgs) {
 
 export async function action({ request, context }: Route.ActionArgs) {
   const tenant = getTenant(context);
+  const canWrite =
+    tenant.isSuperadmin || tenant.permissions.includes(OrgPermission.PLAYGROUNDS_WRITE);
+  if (!canWrite) {
+    return data(
+      { ok: false, error: 'You do not have permission to update playgrounds.' },
+      { status: 403 },
+    );
+  }
+
   const formData = await request.formData();
   const intent = String(formData.get('intent') ?? '');
   const slug = String(formData.get('slug') ?? '');
-  if (!slug) return { ok: false };
+  if (!slug) {
+    return data({ ok: false, error: 'Missing slug.' }, { status: 400 });
+  }
 
   if (intent === 'toggle-keep') {
-    const nextValue = formData.get('keepForever') === 'true';
-    await setPlaygroundKeepForever({ orgId: tenant.orgId }, slug, nextValue);
-    return { ok: true };
+    try {
+      const nextValue = formData.get('keepForever') === 'true';
+      await setPlaygroundKeepForever({ orgId: tenant.orgId }, slug, nextValue);
+      return { ok: true };
+    } catch (cause) {
+      if (cause instanceof PlaygroundError) {
+        return data({ ok: false, error: cause.message }, { status: cause.status });
+      }
+      throw cause;
+    }
   }
 
-  if (intent === 'archive') {
-    await archivePlayground({ orgId: tenant.orgId }, slug);
-    return { ok: true };
-  }
-
-  return { ok: false };
-}
-
-function formatRelative(iso: string): string {
-  const diffMs = Date.now() - new Date(iso).getTime();
-  const mins = Math.floor(diffMs / 60_000);
-  if (mins < 1) return 'just now';
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
-}
-
-function ReviewStatusBadge({ status }: { status: string }) {
-  if (status === 'pending') {
-    return (
-      <Badge variant="outline" className="gap-1 border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300">
-        <Clock className="h-3 w-3" />
-        Waiting review
-      </Badge>
-    );
-  }
-  if (status === 'approved') {
-    return (
-      <Badge variant="outline" className="gap-1 border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
-        <CheckCircle2 className="h-3 w-3" />
-        Approved
-      </Badge>
-    );
-  }
-  if (status === 'changes_requested') {
-    return (
-      <Badge variant="outline" className="gap-1 border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300">
-        <AlertCircle className="h-3 w-3" />
-        Changes requested
-      </Badge>
-    );
-  }
-  return null;
+  return data({ ok: false, error: 'Unknown action.' }, { status: 400 });
 }
 
 const TABS = [
@@ -172,9 +158,42 @@ const TABS = [
   { id: 'archived', label: 'Archived' },
 ] as const;
 
+function KeepToggleButton({ slug, keepForever }: { slug: string; keepForever: boolean }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const isSubmitting = fetcher.state !== 'idle';
+  const label = keepForever ? 'Remove from Kept' : 'Keep forever (skip auto-expiry)';
+
+  return (
+    <fetcher.Form method="post">
+      <input type="hidden" name="intent" value="toggle-keep" />
+      <input type="hidden" name="slug" value={slug} />
+      <input type="hidden" name="keepForever" value={String(!keepForever)} />
+      <button
+        type="submit"
+        disabled={isSubmitting}
+        title={label}
+        aria-label={label}
+        className={`rounded-md p-1.5 transition-colors disabled:opacity-50 ${
+          keepForever
+            ? 'bg-blue-50 text-blue-600 dark:bg-blue-950 dark:text-blue-400'
+            : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800'
+        }`}
+      >
+        {isSubmitting ? (
+          <Loader2 className="h-4 w-4 animate-spin" />
+        ) : (
+          <Bookmark className="h-4 w-4" fill={keepForever ? 'currentColor' : 'none'} />
+        )}
+      </button>
+    </fetcher.Form>
+  );
+}
+
 export default function PlaygroundsLibrary({ loaderData }: Route.ComponentProps) {
-  const { orgSlug, tab, project, search, projects, playgrounds } = loaderData;
+  const { orgSlug, tab, project, search, projects, canWrite, playgrounds } = loaderData;
   const [, setSearchParams] = useSearchParams();
+
+  const hasActiveFilters = tab !== 'all' || project !== '' || search !== '';
 
   const updateFilter = (next: { tab?: string; project?: string; q?: string }) => {
     const params = new URLSearchParams();
@@ -213,6 +232,7 @@ export default function PlaygroundsLibrary({ loaderData }: Route.ComponentProps)
                 key={item.id}
                 type="button"
                 onClick={() => updateFilter({ tab: item.id })}
+                aria-pressed={active}
                 className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                   active
                     ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
@@ -230,7 +250,9 @@ export default function PlaygroundsLibrary({ loaderData }: Route.ComponentProps)
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-400" />
             <Input
+              key={search}
               name="q"
+              aria-label="Search playgrounds"
               defaultValue={search}
               placeholder="Search title, slug, or summary..."
               className="pl-9"
@@ -239,7 +261,8 @@ export default function PlaygroundsLibrary({ loaderData }: Route.ComponentProps)
           {projects.length > 0 && (
             <select
               name="project"
-              defaultValue={project}
+              aria-label="Filter by project"
+              value={project}
               onChange={(e) => updateFilter({ project: e.target.value })}
               className="h-9 rounded-md border border-zinc-200 bg-white px-3 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
             >
@@ -268,6 +291,17 @@ export default function PlaygroundsLibrary({ loaderData }: Route.ComponentProps)
             Publish one from any agent via MCP (<code className="font-mono">publish_playground</code>)
             or CLI (<code className="font-mono">bun run cli playground publish</code>).
           </p>
+          {hasActiveFilters && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mt-4"
+              onClick={() => setSearchParams(new URLSearchParams())}
+            >
+              Clear filters
+            </Button>
+          )}
         </div>
       ) : (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -289,22 +323,9 @@ export default function PlaygroundsLibrary({ loaderData }: Route.ComponentProps)
                       {pg.slug}
                     </p>
                   </div>
-                  <Form method="post">
-                    <input type="hidden" name="intent" value="toggle-keep" />
-                    <input type="hidden" name="slug" value={pg.slug} />
-                    <input type="hidden" name="keepForever" value={String(!pg.keepForever)} />
-                    <button
-                      type="submit"
-                      title={pg.keepForever ? 'Remove from Kept' : 'Keep forever (skip auto-expiry)'}
-                      className={`rounded-md p-1.5 transition-colors ${
-                        pg.keepForever
-                          ? 'bg-blue-50 text-blue-600 dark:bg-blue-950 dark:text-blue-400'
-                          : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800'
-                      }`}
-                    >
-                      <Bookmark className="h-4 w-4" fill={pg.keepForever ? 'currentColor' : 'none'} />
-                    </button>
-                  </Form>
+                  {canWrite && pg.archivedAt === null && (
+                    <KeepToggleButton slug={pg.slug} keepForever={pg.keepForever} />
+                  )}
                 </div>
 
                 {pg.summary && (
@@ -320,17 +341,7 @@ export default function PlaygroundsLibrary({ loaderData }: Route.ComponentProps)
                       Static v{pg.currentVersion}
                     </Badge>
                   ) : (
-                    <Badge
-                      variant="outline"
-                      className={`gap-1 ${
-                        pg.healthStatus === 'online'
-                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                          : 'border-zinc-300 text-zinc-600 dark:border-zinc-700 dark:text-zinc-400'
-                      }`}
-                    >
-                      <Globe className="h-3 w-3" />
-                      Live · {pg.healthStatus}
-                    </Badge>
+                    <LiveHealthBadge status={pg.healthStatus} showPrefix />
                   )}
 
                   <ReviewStatusBadge status={pg.reviewStatus} />
@@ -342,7 +353,7 @@ export default function PlaygroundsLibrary({ loaderData }: Route.ComponentProps)
 
               <div className="mt-4 flex items-center justify-between border-t border-zinc-100 pt-3 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
                 <div className="flex items-center gap-3">
-                  <span>{formatRelative(pg.updatedAt)}</span>
+                  <span>{formatRelativeTime(pg.updatedAt)}</span>
                   {pg.sourceMachine && (
                     <span className="inline-flex items-center gap-1">
                       <Server className="h-3 w-3" />
@@ -358,15 +369,23 @@ export default function PlaygroundsLibrary({ loaderData }: Route.ComponentProps)
                 </div>
 
                 <div className="flex items-center gap-2">
-                  <a
-                    href={pg.previewUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    title="Open preview subdomain directly"
-                    className="inline-flex items-center gap-1 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
+                  <CopyLinkButton
+                    url={pg.viewUrl}
+                    label="Copy playground link"
+                    className="inline-flex items-center text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                  />
+                  {pg.archivedAt === null && (
+                    <a
+                      href={pg.previewUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      title="Open preview subdomain directly"
+                      aria-label="Open preview subdomain directly"
+                      className="inline-flex items-center gap-1 text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
                   <Link
                     to={`/org/${orgSlug}/playgrounds/${pg.slug}`}
                     className="font-medium text-zinc-900 hover:underline dark:text-zinc-100"

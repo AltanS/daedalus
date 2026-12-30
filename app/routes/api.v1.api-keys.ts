@@ -19,8 +19,8 @@ import { parsePaginationParams, paginatedJson } from '#app/lib/pagination.server
 
 /** Body accepted by `POST /api/v1/api-keys`. */
 const createApiKeyBodySchema = z.object({
-  org: z.string(),
-  name: z.string(),
+  org: z.string().trim().min(1),
+  name: z.string().trim().min(1),
 });
 
 export async function loader({ request }: Route.LoaderArgs): Promise<Response> {
@@ -32,7 +32,7 @@ export async function loader({ request }: Route.LoaderArgs): Promise<Response> {
   assertOrgAccess(auth, orgId);
 
   const pagination = parsePaginationParams(url.searchParams);
-  const { rows, total } = await listApiKeys(auth.ctx, pagination);
+  const { rows, total } = await listApiKeys({ orgId }, pagination);
   return paginatedJson({ data: rows, total, limit: pagination.limit, offset: pagination.offset });
 }
 
@@ -48,10 +48,13 @@ export async function action({ request }: Route.ActionArgs): Promise<Response> {
 
   assertOrgAccess(auth, orgId);
 
-  const { key, record } = await createApiKey(auth.ctx, {
-    name,
-    createdBy: auth.apiKey.createdBy ?? null,
-  });
+  const { key, record } = await createApiKey(
+    { orgId },
+    {
+      name,
+      createdBy: auth.apiKey.createdBy ?? null,
+    },
+  );
 
   return new Response(JSON.stringify({ key, record }), {
     status: 201,

@@ -1,4 +1,5 @@
 import {
+  data,
   isRouteErrorResponse,
   Links,
   Meta,
@@ -47,11 +48,15 @@ export async function loader({ request }: Route.LoaderArgs) {
   // database by `authMiddleware` on every authenticated route.
   const user = session.get('user') ?? null;
 
-  return {
-    toast,
-    user,
-    headers: combineHeaders(toastHeaders),
-  };
+  return data(
+    {
+      toast,
+      user,
+    },
+    {
+      headers: combineHeaders(toastHeaders),
+    },
+  );
 }
 
 export function Layout({ children }: { children: React.ReactNode }) {
@@ -96,7 +101,7 @@ export default function App() {
   return (
     <LoadingProvider>
       <Outlet />
-      <Toaster closeButton position="bottom-right" theme={'light'} />
+      <Toaster closeButton position="bottom-right" />
     </LoadingProvider>
   );
 }

@@ -1,23 +1,14 @@
-import { useLoading } from '#app/context/loading';
-import { Link, useNavigation, Form } from 'react-router';
-import { cn } from '#app/lib/utils';
-import { ArrowLeft, User, LogOut, Settings } from 'lucide-react';
-import { AppSidebar } from './app-sidebar';
-import { SidebarInset, SidebarProvider, SidebarTrigger } from './ui/sidebar';
-import { Separator } from './ui/separator';
-import { ThemeToggle } from './theme-toggle';
-import { useUser } from '#app/hooks/use-user';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from './ui/dropdown-menu';
-import { Button } from './ui/button';
-import { Avatar, AvatarFallback } from './ui/avatar';
 import * as React from 'react';
+import { Link, useNavigation } from 'react-router';
+import { ArrowLeft } from 'lucide-react';
+import { useLoading } from '#app/context/loading';
+import { useUser } from '#app/hooks/use-user';
+import { cn } from '#app/lib/utils';
+import { AppSidebar } from './app-sidebar';
+import { ThemeToggle } from './theme-toggle';
+import { Separator } from './ui/separator';
+import { SidebarInset, SidebarProvider, SidebarTrigger } from './ui/sidebar';
+import { UserAccountMenu } from './user-account-menu';
 
 export default function AppWrapper({
   title,
@@ -84,43 +75,7 @@ function InnerContent({
           <div className="flex flex-1 items-center justify-between">
             <h1 className="text-xl font-semibold">{title || 'Dashboard'}</h1>
             <div className="flex items-center gap-3">
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button variant="ghost" className="flex items-center gap-2">
-                    <Avatar className="h-7 w-7">
-                      <AvatarFallback className="text-sm">
-                        {user.name.charAt(0).toUpperCase()}
-                      </AvatarFallback>
-                    </Avatar>
-                    <span className="hidden sm:inline text-sm">{user.name}</span>
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-48">
-                  <DropdownMenuLabel>My Account</DropdownMenuLabel>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem asChild>
-                    <Link to="/profile" className="flex items-center cursor-pointer">
-                      <User className="mr-2 h-4 w-4" />
-                      Profile
-                    </Link>
-                  </DropdownMenuItem>
-                  <DropdownMenuItem asChild>
-                    <Link to="/dashboard" className="flex items-center cursor-pointer">
-                      <Settings className="mr-2 h-4 w-4" />
-                      Dashboard
-                    </Link>
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem className="p-0">
-                    <Form action="/logout" method="post" className="w-full">
-                      <button className="flex items-center w-full px-2 py-1.5 text-sm cursor-pointer">
-                        <LogOut className="mr-2 h-4 w-4" />
-                        Logout
-                      </button>
-                    </Form>
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
+              <UserAccountMenu user={user} />
               <ThemeToggle />
             </div>
           </div>
@@ -130,6 +85,7 @@ function InnerContent({
         <div className="bg-muted/50 border-b px-4 py-2 sm:px-6 lg:px-8">
           <Link
             to={backTo}
+            relative="path"
             className="inline-flex items-center text-sm text-muted-foreground hover:text-foreground transition-colors"
           >
             <ArrowLeft className="w-4 h-4 mr-2" />

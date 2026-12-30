@@ -4,6 +4,7 @@
  * Single source of truth for all environment variable access.
  */
 
+import { networkInterfaces } from 'node:os';
 import { requireEnv, optionalEnv, optionalBoolEnv, optionalIntEnv } from '@sprqvntrs/helpers';
 
 function parseTrustProxy(raw: string | undefined, isProduction: boolean): boolean | number | string {
@@ -18,15 +19,66 @@ function parseTrustProxy(raw: string | undefined, isProduction: boolean): boolea
 
 function resolveHostname(rawUrl: string): string {
   try {
-    return new URL(rawUrl).hostname.toLowerCase();
+    return new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, '');
   } catch {
     return 'localhost';
   }
 }
 
+function sanitizePreviewBaseDomain(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:\*\.)+/, '')
+    .replace(/^\.+|\.+$/g, '');
+}
+
+function isTailscaleAddress(addr: string): boolean {
+  if (addr.startsWith('fd7a:115c:a1e0:')) {
+    return true;
+  }
+  const parts = addr.split('.');
+  if (parts.length !== 4) return false;
+  const first = Number(parts[0]);
+  const second = Number(parts[1]);
+  return (
+    /^\d{1,3}$/.test(parts[0] ?? '') &&
+    /^\d{1,3}$/.test(parts[1] ?? '') &&
+    first === 100 &&
+    second >= 64 &&
+    second <= 127
+  );
+}
+
+function parseBlockedProxyHosts(rawCsv: string): readonly string[] {
+  const hosts = new Set<string>();
+  for (const part of rawCsv.split(',')) {
+    const clean = part.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (clean.length > 0) {
+      hosts.add(clean);
+    }
+  }
+  try {
+    const ifaces = networkInterfaces();
+    for (const entries of Object.values(ifaces)) {
+      if (!entries) continue;
+      for (const entry of entries) {
+        const addr = (entry.address.split('%')[0] ?? '').trim().toLowerCase();
+        if (isTailscaleAddress(addr)) {
+          hosts.add(addr);
+        }
+      }
+    }
+  } catch {
+    // Ignore restricted container environments where networkInterfaces() fails.
+  }
+  return [...hosts];
+}
+
 const isProduction = process.env.NODE_ENV === 'production';
 const appUrl = optionalEnv('APP_URL', 'http://localhost:3000');
-const previewBaseDomainEnv = optionalEnv('PREVIEW_BASE_DOMAIN', '').trim().toLowerCase();
+const previewBaseDomainEnv = sanitizePreviewBaseDomain(optionalEnv('PREVIEW_BASE_DOMAIN', ''));
+const blockedProxyHosts = parseBlockedProxyHosts(optionalEnv('BLOCKED_PROXY_HOSTS', ''));
 
 export const CONFIG = {
   app: {
@@ -51,6 +103,7 @@ export const CONFIG = {
     defaultTtlDays: optionalIntEnv('DEFAULT_PLAYGROUND_TTL_DAYS', 14),
     archivePurgeDays: optionalIntEnv('ARCHIVE_PURGE_DAYS', 30),
     allowLoopbackProxyTargets: optionalBoolEnv('ALLOW_LOOPBACK_PROXY_TARGETS', !isProduction),
+    blockedProxyHosts,
   },
 
   database: {
@@ -61,7 +114,9 @@ export const CONFIG = {
     name: optionalEnv('DB_NAME', 'daedalus'),
     ssl: optionalBoolEnv('DB_SSL', false),
     get url() {
-      return `postgres://${this.user}:${this.password}@${this.host}:${this.port}/${this.name}`;
+      const user = encodeURIComponent(this.user);
+      const password = encodeURIComponent(this.password);
+      return `postgres://${user}:${password}@${this.host}:${this.port}/${this.name}`;
     },
     pool: {
       max: optionalIntEnv('DB_POOL_MAX', 10),

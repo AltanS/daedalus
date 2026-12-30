@@ -1,13 +1,13 @@
 /**
- * `bun run cli mcp` — Model Context Protocol (MCP) stdio server & client config printer.
+ * `bun run cli mcp` - Model Context Protocol (MCP) stdio server and client config printer.
  *
  * Two modes:
- * - Remote HTTP proxy (`--remote <url>`, `--prod`, or `FACTORY_MCP_URL`):
+ * - Remote HTTP proxy (`--remote <url>`, `--prod`, or `DAEDALUS_MCP_URL`):
  *   Reads newline-delimited JSON-RPC on stdin, forwards each message via HTTP
  *   POST to `<url>/api/mcp` with `Authorization: Bearer <token>` (from
- *   `FACTORY_API_KEY` or `--token-file <path>`), and writes responses to stdout.
+ *   `DAEDALUS_API_KEY` or `--token-file <path>`), and writes responses to stdout.
  * - Local in-process mode (no remote URL):
- *   Dispatches directly against `createFactoryMcpServer()` using the local
+ *   Dispatches directly against `createDaedalusMcpServer()` using the local
  *   database and `--org <slug>` (default: `default` or first org in DB).
  *
  * STDOUT carries MCP JSON-RPC frames and nothing else. Diagnostics go to stderr.
@@ -18,7 +18,7 @@ import { createInterface } from 'node:readline';
 import type { Command } from 'commander';
 import { z } from 'zod';
 import type { ApiKeyAuth } from '#app/lib/api-auth.server';
-import type { JsonObject, JsonValue } from '#app/lib/json';
+import type { JsonValue } from '#app/lib/json';
 import {
   MCP_PATH,
   MCP_RPC_ERROR,
@@ -26,6 +26,7 @@ import {
   handleMcpMessage,
   rpcError,
 } from '#app/lib/mcp/protocol.server';
+import { getDaedalusApiKey, getDaedalusMcpUrl, getDaedalusProdUrl } from '../lib/env';
 import {
   DEFAULT_MCP_TOKEN_ENV_VAR,
   MCP_CONFIG_CLIENTS,
@@ -34,10 +35,31 @@ import {
 
 const TOKEN_ENV_VAR = DEFAULT_MCP_TOKEN_ENV_VAR;
 const REQUEST_TIMEOUT_MS = 60_000;
-const EOF_GRACE_MS = 2_000;
+const EOF_GRACE_MS = 30_000;
 
-const jsonObjectSchema: z.ZodType<JsonObject> = z.record(z.string(), z.json());
 const rpcIdSchema = z.union([z.string(), z.number().int()]);
+
+// Shallow envelope schemas avoid recursively traversing multi-MiB HTML arguments/responses.
+const shallowIdSchema = z.looseObject({ id: rpcIdSchema });
+const shallowMethodSchema = z.looseObject({ method: z.string() });
+const shallowToolNameSchema = z.looseObject({
+  params: z.looseObject({ name: z.string() }),
+});
+const shallowModernVersionSchema = z.looseObject({
+  params: z.looseObject({
+    _meta: z.looseObject({
+      [META_PROTOCOL_VERSION]: z.string(),
+    }),
+  }),
+});
+const shallowResponseSchema = z.looseObject({
+  jsonrpc: z.literal('2.0'),
+});
+const shallowInitializeResultSchema = z.looseObject({
+  result: z.looseObject({
+    protocolVersion: z.string(),
+  }),
+});
 
 export interface McpCommandOptions {
   printConfig?: string;
@@ -55,6 +77,10 @@ export interface McpGlobalOptions {
   token?: string;
 }
 
+export interface McpCommandHooks {
+  readonly onLocalDbUsed?: () => void;
+}
+
 function resolveRemoteEndpoint(rawUrl: string): string {
   const trimmed = rawUrl.replace(/\/+$/, '');
   return trimmed.endsWith(MCP_PATH) ? trimmed : `${trimmed}${MCP_PATH}`;
@@ -69,7 +95,7 @@ function readToken(opts: { tokenFlag?: string; tokenFile?: string }): string | n
       return null;
     }
   }
-  const fromFlagOrEnv = (opts.tokenFlag ?? process.env[TOKEN_ENV_VAR] ?? '').trim();
+  const fromFlagOrEnv = (opts.tokenFlag ?? getDaedalusApiKey() ?? '').trim();
   return fromFlagOrEnv.length > 0 ? fromFlagOrEnv : null;
 }
 
@@ -88,7 +114,7 @@ function writeOut(line: string): void {
 function extractRequestMeta(line: string): ExtractedRequestMeta {
   let raw: JsonValue;
   try {
-    // SAFETY: `JSON.parse` output is a JsonValue by construction; fields are checked via Zod below.
+    // SAFETY: `JSON.parse` output is a JsonValue by construction; fields are checked via shallow Zod schemas below.
     raw = JSON.parse(line) as JsonValue;
   } catch {
     return {
@@ -99,39 +125,27 @@ function extractRequestMeta(line: string): ExtractedRequestMeta {
       parseError: true,
     };
   }
-  const obj = jsonObjectSchema.safeParse(raw);
-  if (!obj.success) {
-    return {
-      id: undefined,
-      method: undefined,
-      toolName: undefined,
-      modernVersion: undefined,
-      parseError: false,
-    };
-  }
-  const idParsed = rpcIdSchema.safeParse(obj.data.id);
-  const methodParsed = z.string().safeParse(obj.data.method);
-  const paramsParsed = jsonObjectSchema.safeParse(obj.data.params);
-  const metaParsed = paramsParsed.success
-    ? jsonObjectSchema.safeParse(paramsParsed.data._meta)
-    : { success: false as const };
-  const modernParsed = metaParsed.success
-    ? z.string().safeParse(metaParsed.data[META_PROTOCOL_VERSION])
-    : { success: false as const };
-  const nameParsed = paramsParsed.success
-    ? z.string().safeParse(paramsParsed.data.name)
-    : { success: false as const };
+
+  const idParsed = shallowIdSchema.safeParse(raw);
+  const methodParsed = shallowMethodSchema.safeParse(raw);
+  const toolNameParsed = shallowToolNameSchema.safeParse(raw);
+  const modernVersionParsed = shallowModernVersionSchema.safeParse(raw);
 
   return {
-    id: idParsed.success && methodParsed.success ? idParsed.data : undefined,
-    method: methodParsed.success ? methodParsed.data : undefined,
-    toolName: nameParsed.success ? nameParsed.data : undefined,
-    modernVersion: modernParsed.success ? modernParsed.data : undefined,
+    id: idParsed.success ? idParsed.data.id : undefined,
+    method: methodParsed.success ? methodParsed.data.method : undefined,
+    toolName: toolNameParsed.success ? toolNameParsed.data.params.name : undefined,
+    modernVersion: modernVersionParsed.success
+      ? modernVersionParsed.data.params._meta[META_PROTOCOL_VERSION]
+      : undefined,
     parseError: false,
   };
 }
 
-async function runStdioHttpProxy(endpoint: string, tokenOpts: { tokenFlag?: string; tokenFile?: string }): Promise<void> {
+async function runStdioHttpProxy(
+  endpoint: string,
+  tokenOpts: { tokenFlag?: string; tokenFile?: string },
+): Promise<void> {
   let legacyVersion: string | null = null;
   const inFlight = new Set<Promise<void>>();
   const stop = new AbortController();
@@ -206,26 +220,27 @@ async function runStdioHttpProxy(endpoint: string, tokenOpts: { tokenFlag?: stri
     }
 
     const text = await response.text().catch(() => '');
-    if (info.id === undefined) return;
+    if (info.id === undefined || response.status === 202) return;
 
     try {
-      // SAFETY: `JSON.parse` output is validated by `jsonObjectSchema` below.
-      const parsed = jsonObjectSchema.safeParse(JSON.parse(text) as JsonValue);
-      if (
-        parsed.success &&
-        parsed.data.jsonrpc === '2.0' &&
-        ('result' in parsed.data || 'error' in parsed.data)
-      ) {
+      // SAFETY: `JSON.parse` output is validated by shallow Zod schemas below.
+      const parsedJson = JSON.parse(text) as JsonValue;
+      const envelope = shallowResponseSchema.safeParse(parsedJson);
+      if (envelope.success && ('result' in envelope.data || 'error' in envelope.data)) {
         if (info.method === 'initialize') {
-          const resultObj = jsonObjectSchema.safeParse(parsed.data.result);
-          const agreed = resultObj.success
-            ? z.string().safeParse(resultObj.data.protocolVersion)
-            : { success: false as const };
-          if (agreed.success) {
-            legacyVersion = agreed.data;
+          const initResult = shallowInitializeResultSchema.safeParse(parsedJson);
+          if (initResult.success) {
+            legacyVersion = initResult.data.result.protocolVersion;
           }
         }
-        writeOut(JSON.stringify(parsed.data));
+        // Auth/transport errors from HTTP return `id: null`; stamp the caller's
+        // request ID so stdio MCP clients never hang waiting on an unmatched frame.
+        const responseId = shallowIdSchema.safeParse(parsedJson);
+        if ('error' in envelope.data && !responseId.success) {
+          writeOut(JSON.stringify({ ...envelope.data, id: info.id }));
+          return;
+        }
+        writeOut(JSON.stringify(envelope.data));
         return;
       }
     } catch {
@@ -310,9 +325,9 @@ async function resolveLocalCaller(opts: {
 }
 
 async function runStdioLocal(opts: { orgSlug?: string; superadmin: boolean }): Promise<void> {
-  const { createFactoryMcpServer } = await import('#app/mcp/tools.server');
+  const { createDaedalusMcpServer } = await import('#app/mcp/tools.server');
   const caller = await resolveLocalCaller(opts);
-  const server = createFactoryMcpServer();
+  const server = createDaedalusMcpServer();
   const stop = new AbortController();
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -338,7 +353,16 @@ async function runStdioLocal(opts: { orgSlug?: string; superadmin: boolean }): P
 export async function runMcpCommand(
   opts: McpCommandOptions,
   globalOpts: McpGlobalOptions,
+  hooks?: McpCommandHooks,
 ): Promise<boolean> {
+  let prodUrl: string | undefined;
+  if (globalOpts.prod) {
+    prodUrl = getDaedalusProdUrl();
+    if (!prodUrl) {
+      throw new Error('--prod requires DAEDALUS_PROD_URL env var to be set');
+    }
+  }
+
   if (opts.printConfig !== undefined) {
     const client = MCP_CONFIG_CLIENTS.find((c) => c === opts.printConfig);
     if (!client) {
@@ -346,12 +370,7 @@ export async function runMcpCommand(
         `Unknown client "${opts.printConfig}". Expected one of: ${MCP_CONFIG_CLIENTS.join(', ')}`,
       );
     }
-    const rawUrl =
-      opts.url ??
-      globalOpts.remote ??
-      (globalOpts.prod ? process.env.FACTORY_PROD_URL : undefined) ??
-      process.env.APP_URL ??
-      'http://localhost:3000';
+    const rawUrl = opts.url ?? globalOpts.remote ?? prodUrl ?? process.env.APP_URL ?? 'http://localhost:3000';
     const httpUrl = opts.http ? resolveRemoteEndpoint(rawUrl) : null;
     for (const line of formatMcpClientConfig({
       client,
@@ -363,11 +382,7 @@ export async function runMcpCommand(
     return false;
   }
 
-  const remoteUrl =
-    opts.url ??
-    globalOpts.remote ??
-    (globalOpts.prod ? process.env.FACTORY_PROD_URL : undefined) ??
-    process.env.FACTORY_MCP_URL;
+  const remoteUrl = opts.url ?? globalOpts.remote ?? prodUrl ?? getDaedalusMcpUrl();
 
   if (remoteUrl) {
     await runStdioHttpProxy(resolveRemoteEndpoint(remoteUrl), {
@@ -377,6 +392,7 @@ export async function runMcpCommand(
     return false;
   }
 
+  hooks?.onLocalDbUsed?.();
   await runStdioLocal({
     orgSlug: opts.org,
     superadmin: opts.superadmin !== false,
@@ -384,7 +400,7 @@ export async function runMcpCommand(
   return true;
 }
 
-export function registerMcpCommands(program: Command): void {
+export function registerMcpCommands(program: Command, hooks?: McpCommandHooks): void {
   program
     .command('mcp')
     .description(
@@ -402,6 +418,6 @@ export function registerMcpCommands(program: Command): void {
     .option('--server-name <name>', 'MCP server key name in --print-config', 'daedalus')
     .action(async (opts: McpCommandOptions, command: Command) => {
       const globalOpts = command.optsWithGlobals<McpGlobalOptions>();
-      await runMcpCommand(opts, globalOpts);
+      await runMcpCommand(opts, globalOpts, hooks);
     });
 }

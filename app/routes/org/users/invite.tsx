@@ -1,5 +1,7 @@
 import type { Route } from './+types/invite';
-import { Form, redirect, useNavigation } from 'react-router';
+import { useEffect } from 'react';
+import { Form, Link, redirect, useLocation, useNavigation } from 'react-router';
+import { z } from 'zod';
 import { canInviteMembers } from '#app/middleware/tenant';
 import { orgContext } from '#app/middleware/context';
 import { addOrganizationMember } from '#app/models/organizations.server';
@@ -8,8 +10,6 @@ import { orgRoleSchema } from '#app/types/permissions';
 import { RouteErrorBoundary } from '#app/components/route-error-boundary';
 import { useFormField } from '#app/hooks/use-form-field';
 import { useClearForm } from '#app/utils/form-storage';
-import { useEffect, useRef } from 'react';
-import { z } from 'zod';
 
 export { RouteErrorBoundary as ErrorBoundary };
 
@@ -18,12 +18,16 @@ export const handle = {
   backTo: '../',
 };
 
+export function meta() {
+  return [{ title: 'Invite User | Daedalus' }];
+}
+
 // Require invite permission
 export const middleware = [canInviteMembers];
 
 /** Fields the invite form submits; an unset or unknown role defaults to `member`. */
 const inviteFormSchema = z.object({
-  email: z.string().min(1),
+  email: z.string().trim().min(1),
   role: orgRoleSchema.catch('member').default('member'),
 });
 
@@ -33,6 +37,10 @@ export async function loader({ params }: Route.LoaderArgs) {
 
 export async function action({ request, context, params }: Route.ActionArgs) {
   const org = context.get(orgContext);
+  if (!org) {
+    return { error: 'Organization not found.' };
+  }
+
   const formData = await request.formData();
 
   const fields = inviteFormSchema.safeParse(Object.fromEntries(formData));
@@ -49,7 +57,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
   try {
     await addOrganizationMember({
-      organizationId: org!.id,
+      organizationId: org.id,
       userId: user.id,
       role,
     });
@@ -62,6 +70,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
 export default function InviteUser({ loaderData, actionData }: Route.ComponentProps) {
   const { orgSlug } = loaderData;
+  const location = useLocation();
   const navigation = useNavigation();
   const isSubmitting = navigation.state === 'submitting';
 
@@ -70,20 +79,20 @@ export default function InviteUser({ loaderData, actionData }: Route.ComponentPr
   const [persistedRole, setPersistedRole] = useFormField(formId, 'role', 'member');
   const clearForm = useClearForm(formId);
 
-  // Clear persisted data on successful redirect
-  const prevState = useRef(navigation.state);
+  // Clear persisted data only when navigating away after a successful submit redirect.
   useEffect(() => {
-    if (navigation.state === 'loading' && navigation.formAction) {
+    if (
+      navigation.state === 'loading' &&
+      navigation.formAction &&
+      navigation.location?.pathname !== location.pathname
+    ) {
       clearForm();
     }
-    prevState.current = navigation.state;
-  }, [navigation.state, navigation.formAction, clearForm]);
+  }, [navigation.state, navigation.formAction, navigation.location?.pathname, location.pathname, clearForm]);
 
   return (
     <div>
-      <h1 className="text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-        Invite User
-      </h1>
+      <h1 className="text-2xl font-bold text-zinc-900 dark:text-zinc-100">Invite User</h1>
       <p className="mt-2 text-zinc-600 dark:text-zinc-400">
         Add a new user to your organization by their email address.
       </p>
@@ -107,7 +116,7 @@ export default function InviteUser({ loaderData, actionData }: Route.ComponentPr
             id="email"
             name="email"
             required
-            className="mt-1 block w-full rounded-md border border-zinc-300 px-3 py-2 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 dark:border-zinc-600 dark:bg-zinc-700"
+            className="mt-1 block w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 dark:border-zinc-600 dark:bg-zinc-700 dark:text-zinc-100"
             placeholder="user@example.com"
             value={persistedEmail}
             onChange={(e) => setPersistedEmail(e.target.value)}
@@ -124,7 +133,7 @@ export default function InviteUser({ loaderData, actionData }: Route.ComponentPr
           <select
             id="role"
             name="role"
-            className="mt-1 block w-full rounded-md border border-zinc-300 px-3 py-2 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 dark:border-zinc-600 dark:bg-zinc-700"
+            className="mt-1 block w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 dark:border-zinc-600 dark:bg-zinc-700 dark:text-zinc-100"
             value={persistedRole}
             onChange={(e) => setPersistedRole(e.target.value)}
           >
@@ -142,12 +151,12 @@ export default function InviteUser({ loaderData, actionData }: Route.ComponentPr
           >
             {isSubmitting ? 'Inviting...' : 'Invite User'}
           </button>
-          <a
-            href={`/org/${orgSlug}/users`}
+          <Link
+            to={`/org/${orgSlug}/users`}
             className="rounded-lg border border-zinc-300 px-4 py-2 font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-600 dark:text-zinc-300 dark:hover:bg-zinc-800"
           >
             Cancel
-          </a>
+          </Link>
         </div>
       </Form>
     </div>

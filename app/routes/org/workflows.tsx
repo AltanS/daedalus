@@ -1,11 +1,11 @@
 import type { Route } from './+types/workflows';
-import { Form, useNavigation, useRevalidator } from 'react-router';
+import { Form, data, useNavigation, useRevalidator } from 'react-router';
 import { useEffect } from 'react';
 import { and, desc, eq, sql } from 'drizzle-orm';
 import { getRawDb } from '#drizzle/tenant-db';
 import { workflows as workflowsTable } from '#drizzle/schema';
 import { getOrchestrator } from '#app/services/workflows.server';
-import { getTenant } from '#app/middleware/tenant';
+import { getTenant, requireAdmin } from '#app/middleware/tenant';
 import { RouteErrorBoundary } from '#app/components/route-error-boundary';
 import { Button } from '#app/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '#app/components/ui/card';
@@ -36,6 +36,9 @@ import { z } from 'zod';
 
 export { RouteErrorBoundary as ErrorBoundary };
 
+// Restrict workflows UI and mutations to org admins and superadmins.
+export const middleware = [requireAdmin];
+
 // Type for workflow records returned from the orchestrator
 interface WorkflowRecord {
   id: string;
@@ -50,6 +53,10 @@ interface WorkflowRecord {
 export const handle = {
   title: 'Workflows',
 };
+
+export function meta() {
+  return [{ title: 'Workflows | Daedalus' }];
+}
 
 export async function loader({ context }: Route.LoaderArgs) {
   const tenant = getTenant(context);
@@ -81,6 +88,13 @@ export async function action({ request, context }: Route.ActionArgs) {
   const tenant = getTenant(context);
   const _user = getUser(context); // ensure auth context; user id not needed here
   void _user;
+
+  const isAdmin =
+    tenant.isSuperadmin || tenant.orgRole === 'owner' || tenant.orgRole === 'admin';
+  if (!isAdmin) {
+    return data({ error: 'Admin access is required to manage workflows.' }, { status: 403 });
+  }
+
   const organizationId = tenant.orgId;
   const formData = await request.formData();
   const intent = formData.get('intent');
@@ -95,6 +109,12 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   switch (intent) {
     case 'trigger': {
+      if (!import.meta.env.DEV) {
+        return data(
+          { error: 'Test workflow trigger is only available in development.' },
+          { status: 403 },
+        );
+      }
       const message =
         z.string().min(1).catch('Triggered from workflows page').parse(formData.get('message'));
       const { workflowId, jobId } = await orchestrator.start({
@@ -141,7 +161,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     }
 
     default:
-      return { error: 'Unknown action' };
+      return data({ error: 'Unknown action' }, { status: 400 });
   }
 }
 
@@ -162,7 +182,10 @@ const statusConfig = {
   completed: { label: 'Completed', icon: CheckCircle, variant: 'outline' },
   failed: { label: 'Failed', icon: XCircle, variant: 'destructive' },
   cancelled: { label: 'Cancelled', icon: Ban, variant: 'secondary' },
-} satisfies Record<WorkflowStatus, { label: string; icon: typeof CheckCircle; variant: BadgeVariant }>;
+} satisfies Record<
+  WorkflowStatus,
+  { label: string; icon: typeof CheckCircle; variant: BadgeVariant }
+>;
 
 type BadgeVariant = 'default' | 'secondary' | 'outline' | 'destructive';
 
@@ -193,7 +216,9 @@ export default function OrgWorkflows({ loaderData }: Route.ComponentProps) {
     navigation.state === 'submitting' && navigation.formData?.get('intent') === 'trigger';
 
   // Auto-refresh when there are active workflows
-  const hasActiveWorkflows = workflows.some((w: WorkflowRecord) => w.status === 'active' || w.status === 'pending');
+  const hasActiveWorkflows = workflows.some(
+    (w: WorkflowRecord) => w.status === 'active' || w.status === 'pending',
+  );
 
   useEffect(() => {
     if (!hasActiveWorkflows) return;
@@ -209,7 +234,7 @@ export default function OrgWorkflows({ loaderData }: Route.ComponentProps) {
     <div className="space-y-8">
       {/* Header Section */}
       <div className="bg-card rounded-lg shadow-sm p-6 border">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <h1 className="text-2xl font-bold tracking-tight">Workflows</h1>
             <p className="text-muted-foreground">Manage and monitor workflow executions</p>
@@ -225,48 +250,52 @@ export default function OrgWorkflows({ loaderData }: Route.ComponentProps) {
               onClick={() => revalidator.revalidate()}
               disabled={revalidator.state === 'loading'}
             >
-              <RefreshCw className={`h-4 w-4 ${revalidator.state === 'loading' ? 'animate-spin' : ''}`} />
+              <RefreshCw
+                className={`h-4 w-4 ${revalidator.state === 'loading' ? 'animate-spin' : ''}`}
+              />
               Refresh
             </Button>
           </div>
         </div>
       </div>
 
-      {/* Trigger Dummy Workflow Card */}
-      <Card>
-        <CardHeader>
-          <CardTitle>Trigger Test Workflow</CardTitle>
-          <CardDescription>
-            Start a new instance of the demonstration workflow. This workflow simulates a 3-stage
-            process: initialization, data processing, and report generation.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <Form method="post" className="flex items-end gap-4">
-            <input type="hidden" name="intent" value="trigger" />
-            <div className="flex-1">
-              <label htmlFor="message" className="text-sm font-medium mb-2 block">
-                Message (optional)
-              </label>
-              <input
-                type="text"
-                id="message"
-                name="message"
-                placeholder="Enter a custom message for the workflow..."
-                className="w-full px-3 py-2 border rounded-md bg-background"
-              />
-            </div>
-            <Button type="submit" disabled={isTriggering}>
-              {isTriggering ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Play className="h-4 w-4" />
-              )}
-              {isTriggering ? 'Starting...' : 'Start Workflow'}
-            </Button>
-          </Form>
-        </CardContent>
-      </Card>
+      {/* Trigger Dummy Workflow Card (dev only) */}
+      {import.meta.env.DEV && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Trigger Test Workflow (Dev Only)</CardTitle>
+            <CardDescription>
+              Start a new instance of the demonstration workflow. This workflow simulates a 3-stage
+              process: initialization, data processing, and report generation.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Form method="post" className="flex flex-col gap-4 sm:flex-row sm:items-end">
+              <input type="hidden" name="intent" value="trigger" />
+              <div className="flex-1">
+                <label htmlFor="message" className="text-sm font-medium mb-2 block">
+                  Message (optional)
+                </label>
+                <input
+                  type="text"
+                  id="message"
+                  name="message"
+                  placeholder="Enter a custom message for the workflow..."
+                  className="w-full px-3 py-2 border rounded-md bg-background"
+                />
+              </div>
+              <Button type="submit" disabled={isTriggering}>
+                {isTriggering ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Play className="h-4 w-4" />
+                )}
+                {isTriggering ? 'Starting...' : 'Start Workflow'}
+              </Button>
+            </Form>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Workflow Management */}
       <Card>
@@ -381,16 +410,18 @@ export default function OrgWorkflows({ loaderData }: Route.ComponentProps) {
           <CardTitle>Recent Workflows</CardTitle>
           <CardDescription>
             View and manage workflow executions
-            {hasActiveWorkflows && (
-              <span className="ml-2 text-blue-500">(auto-refreshing)</span>
-            )}
+            {hasActiveWorkflows && <span className="ml-2 text-blue-500">(auto-refreshing)</span>}
           </CardDescription>
         </CardHeader>
         <CardContent className="p-0">
           {workflows.length === 0 ? (
             <div className="p-8 text-center text-muted-foreground">
               <Workflow className="h-12 w-12 mx-auto mb-4 opacity-50" />
-              <p>No workflows yet. Trigger your first workflow above!</p>
+              <p>
+                {import.meta.env.DEV
+                  ? 'No workflows yet. Trigger a test workflow above.'
+                  : 'No workflows have run in this organization yet.'}
+              </p>
             </div>
           ) : (
             <Table>
@@ -411,9 +442,7 @@ export default function OrgWorkflows({ loaderData }: Route.ComponentProps) {
                     <TableCell className="font-mono text-xs">
                       {workflow.id.slice(0, 8)}...
                     </TableCell>
-                    <TableCell className="font-medium">
-                      {workflow.type}
-                    </TableCell>
+                    <TableCell className="font-medium">{workflow.type}</TableCell>
                     <TableCell>
                       <StatusBadge status={workflow.status} />
                     </TableCell>
@@ -444,7 +473,12 @@ export default function OrgWorkflows({ loaderData }: Route.ComponentProps) {
                           <Form method="post">
                             <input type="hidden" name="intent" value="cancel" />
                             <input type="hidden" name="workflowId" value={workflow.id} />
-                            <Button variant="ghost" size="sm" type="submit">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="submit"
+                              aria-label="Cancel workflow"
+                            >
                               <Ban className="h-4 w-4" />
                               <span className="sr-only">Cancel</span>
                             </Button>
@@ -454,7 +488,12 @@ export default function OrgWorkflows({ loaderData }: Route.ComponentProps) {
                           <Form method="post">
                             <input type="hidden" name="intent" value="retry" />
                             <input type="hidden" name="workflowId" value={workflow.id} />
-                            <Button variant="ghost" size="sm" type="submit">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="submit"
+                              aria-label="Retry workflow"
+                            >
                               <RefreshCw className="h-4 w-4" />
                               <span className="sr-only">Retry</span>
                             </Button>

@@ -22,7 +22,7 @@ import {
   stopWorkflowWorker,
 } from '#app/services/workflows.server';
 import { registerScheduledTasks } from '#app/scheduled-tasks';
-import { closePool } from '#drizzle/db';
+import { closePool, poolInitialized } from '#drizzle/db';
 import { reportError } from '#app/lib/report-error';
 
 const { logger } = createWorkerLogger({
@@ -34,6 +34,9 @@ let isShuttingDown = false;
 
 async function main() {
   logger.info('Starting workflow worker');
+
+  // Wait for database pool connectivity and host indexes before starting pg-boss
+  await poolInitialized;
 
   // Initialize the orchestrator (registers templates and handlers)
   await initializeWorkflows();

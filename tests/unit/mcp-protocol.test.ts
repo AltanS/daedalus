@@ -26,7 +26,7 @@ import {
   type McpToolOutput,
 } from '../../app/lib/mcp/protocol.server';
 import { formatMcpClientConfig } from '../../cli/lib/mcp-config';
-import type { JsonObject } from '../../app/lib/json';
+import type { JsonObject, JsonValue } from '../../app/lib/json';
 
 interface TestCaller {
   readonly orgId: string;
@@ -518,6 +518,7 @@ describe('MCP protocol engine — parse errors, security, and client configs', (
 describe('MCP protocol engine — 2025-11-25 Tasks', () => {
   it('advertises tasks capability, creates working task, polls tasks/get, returns tasks/result, and cancels', async () => {
     const tasks = new Map<string, { record: McpTaskRecord; verdict: string | null }>();
+    let nextId = 0;
 
     const taskStore: McpTaskStore<TestCaller> = {
       async getTask(taskId) {
@@ -534,10 +535,13 @@ describe('MCP protocol engine — 2025-11-25 Tasks', () => {
       },
       async cancelTask(taskId) {
         const entry = tasks.get(taskId);
-        if (!entry) return null;
+        if (!entry) return { state: 'not_found' };
+        if (entry.record.status !== 'working' && entry.record.status !== 'input_required') {
+          return { state: 'terminal', task: entry.record };
+        }
         const updated: McpTaskRecord = { ...entry.record, status: 'cancelled' };
         entry.record = updated;
-        return updated;
+        return { state: 'cancelled', task: updated };
       },
     };
 
@@ -548,9 +552,11 @@ describe('MCP protocol engine — 2025-11-25 Tasks', () => {
       execution: { taskSupport: 'optional' },
       async handler(input, { taskRequest }): Promise<McpToolOutput> {
         if (taskRequest !== undefined) {
+          nextId += 1;
+          const taskId = `rev-${nextId}`;
           const now = new Date().toISOString();
           const record: McpTaskRecord = {
-            taskId: 'rev-1',
+            taskId,
             status: 'working',
             statusMessage: `Waiting for review of ${input.slug}`,
             createdAt: now,
@@ -558,7 +564,7 @@ describe('MCP protocol engine — 2025-11-25 Tasks', () => {
             ttl: taskRequest.ttl ?? 60_000,
             pollInterval: 5_000,
           };
-          tasks.set('rev-1', { record, verdict: null });
+          tasks.set(taskId, { record, verdict: null });
           return { kind: 'mcp_task', task: record };
         }
         return { slug: input.slug, status: 'pending' };
@@ -712,8 +718,8 @@ describe('MCP protocol engine — 2025-11-25 Tasks', () => {
       verdict: 'approved',
     });
 
-    // 6. tasks/cancel works
-    const cancelled = await handleMcpMessage(
+    // 6. tasks/cancel on already-completed task returns -32602
+    const cancelTerminal = await handleMcpMessage(
       {
         body: JSON.stringify({
           jsonrpc: '2.0',
@@ -727,8 +733,356 @@ describe('MCP protocol engine — 2025-11-25 Tasks', () => {
       server,
     );
     assert.strictEqual(
+      z.object({ error: z.object({ code: z.number() }) }).parse(cancelTerminal.body).error.code,
+      MCP_RPC_ERROR.invalidParams,
+    );
+
+    // 7. tasks/cancel on a working task succeeds
+    await handleMcpMessage(
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'tools/call',
+          params: { name: 'request_review', arguments: { slug: 'demo-2' }, task: {} },
+        }),
+        signal,
+      },
+      orgCaller,
+      server,
+    );
+    const cancelled = await handleMcpMessage(
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 9,
+          method: 'tasks/cancel',
+          params: { taskId: 'rev-2' },
+        }),
+        signal,
+      },
+      orgCaller,
+      server,
+    );
+    assert.strictEqual(
       z.object({ result: z.object({ status: z.string() }) }).parse(cancelled.body).result.status,
       'cancelled',
     );
+  });
+
+  it('enforces taskSupport required, rejects malformed params.task, and rejects params.task on non-task tools or servers without taskStore', async () => {
+    const now = new Date().toISOString();
+    const requiredTool = defineMcpTool<{ slug: string }, TestCaller>({
+      name: 'required_task_tool',
+      description: 'Requires task execution.',
+      inputSchema: z.object({ slug: z.string() }),
+      execution: { taskSupport: 'required' },
+      async handler(input): Promise<McpToolOutput> {
+        return {
+          kind: 'mcp_task',
+          task: {
+            taskId: `req-${input.slug}`,
+            status: 'working',
+            createdAt: now,
+            lastUpdatedAt: now,
+            ttl: 60_000,
+          },
+        };
+      },
+    });
+
+    const plainTool = defineMcpTool<Record<string, never>, TestCaller>({
+      name: 'plain_tool',
+      description: 'Does not support tasks.',
+      inputSchema: z.strictObject({}),
+      async handler() {
+        return { ok: true };
+      },
+    });
+
+    const optionalTool = defineMcpTool<Record<string, never>, TestCaller>({
+      name: 'optional_tool',
+      description: 'Optional task support.',
+      inputSchema: z.strictObject({}),
+      execution: { taskSupport: 'optional' },
+      async handler() {
+        return { ok: true };
+      },
+    });
+
+    const noopStore: McpTaskStore<TestCaller> = {
+      async getTask() {
+        return null;
+      },
+      async getTaskResult() {
+        return { state: 'not_found' };
+      },
+      async cancelTask() {
+        return { state: 'not_found' };
+      },
+    };
+
+    const serverWithTasks = createMcpServer({
+      name: 'tasks-test',
+      version: '0.1.0',
+      instructions: '',
+      tools: [requiredTool, plainTool],
+      taskStore: noopStore,
+    });
+    const serverWithoutTasks = createMcpServer({
+      name: 'no-tasks-test',
+      version: '0.1.0',
+      instructions: '',
+      tools: [optionalTool],
+    });
+    const signal = new AbortController().signal;
+
+    // Missing params.task on taskSupport: 'required' -> -32602
+    const missingTask = await handleMcpMessage(
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'required_task_tool', arguments: { slug: 'a' } },
+        }),
+        signal,
+      },
+      orgCaller,
+      serverWithTasks,
+    );
+    assert.strictEqual(
+      z.object({ error: z.object({ code: z.number() }) }).parse(missingTask.body).error.code,
+      MCP_RPC_ERROR.invalidParams,
+    );
+
+    // Valid params.task on taskSupport: 'required' succeeds
+    const validRequired = await handleMcpMessage(
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'required_task_tool', arguments: { slug: 'a' }, task: {} },
+        }),
+        signal,
+      },
+      orgCaller,
+      serverWithTasks,
+    );
+    assert.strictEqual(
+      z.object({ result: z.object({ task: z.object({ taskId: z.string() }) }) }).parse(
+        validRequired.body,
+      ).result.task.taskId,
+      'req-a',
+    );
+
+    // Malformed params.task values -> -32602
+    const invalidTaskValues: JsonValue[] = [
+      null,
+      'invalid',
+      123,
+      { ttl: 0 },
+      { ttl: -10 },
+      { ttl: 1.5 },
+      { extraField: true },
+    ];
+    for (const [index, badTask] of invalidTaskValues.entries()) {
+      const res = await handleMcpMessage(
+        {
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 10 + index,
+            method: 'tools/call',
+            params: { name: 'required_task_tool', arguments: { slug: 'a' }, task: badTask },
+          }),
+          signal,
+        },
+        orgCaller,
+        serverWithTasks,
+      );
+      assert.strictEqual(
+        z.object({ error: z.object({ code: z.number() }) }).parse(res.body).error.code,
+        MCP_RPC_ERROR.invalidParams,
+      );
+    }
+
+    // params.task on non-task tool -> -32602
+    const onPlainTool = await handleMcpMessage(
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 30,
+          method: 'tools/call',
+          params: { name: 'plain_tool', arguments: {}, task: {} },
+        }),
+        signal,
+      },
+      orgCaller,
+      serverWithTasks,
+    );
+    assert.strictEqual(
+      z.object({ error: z.object({ code: z.number() }) }).parse(onPlainTool.body).error.code,
+      MCP_RPC_ERROR.invalidParams,
+    );
+
+    // params.task when server has no taskStore -> -32602
+    const onNoTaskStore = await handleMcpMessage(
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 31,
+          method: 'tools/call',
+          params: { name: 'optional_tool', arguments: {}, task: {} },
+        }),
+        signal,
+      },
+      orgCaller,
+      serverWithoutTasks,
+    );
+    assert.strictEqual(
+      z.object({ error: z.object({ code: z.number() }) }).parse(onNoTaskStore.body).error.code,
+      MCP_RPC_ERROR.invalidParams,
+    );
+  });
+
+  it('handles unknown taskId (-32602), throwing taskStore (-32000), and modern-era resultType complete on tasks/*', async () => {
+    const emptyStore: McpTaskStore<TestCaller> = {
+      async getTask() {
+        return null;
+      },
+      async getTaskResult() {
+        return { state: 'not_found' };
+      },
+      async cancelTask() {
+        return { state: 'not_found' };
+      },
+    };
+    const emptyServer = createMcpServer({
+      name: 'empty-tasks',
+      version: '0.1.0',
+      instructions: '',
+      tools: [],
+      taskStore: emptyStore,
+    });
+    const signal = new AbortController().signal;
+
+    for (const method of ['tasks/get', 'tasks/result', 'tasks/cancel'] as const) {
+      const res = await handleMcpMessage(
+        {
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: method,
+            method,
+            params: { taskId: 'missing-task-id' },
+          }),
+          signal,
+        },
+        orgCaller,
+        emptyServer,
+      );
+      assert.strictEqual(
+        z.object({ error: z.object({ code: z.number() }) }).parse(res.body).error.code,
+        MCP_RPC_ERROR.invalidParams,
+      );
+    }
+
+    // Throwing taskStore returns -32000 without leaking internal error details
+    const throwingStore: McpTaskStore<TestCaller> = {
+      async getTask() {
+        throw new Error('pg secret failure');
+      },
+      async getTaskResult() {
+        throw new Error('pg secret failure');
+      },
+      async cancelTask() {
+        throw new Error('pg secret failure');
+      },
+    };
+    const throwingServer = createMcpServer({
+      name: 'throwing-tasks',
+      version: '0.1.0',
+      instructions: '',
+      tools: [],
+      taskStore: throwingStore,
+    });
+
+    for (const method of ['tasks/get', 'tasks/result', 'tasks/cancel'] as const) {
+      const res = await handleMcpMessage(
+        {
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: `err-${method}`,
+            method,
+            params: { taskId: 'rev-1' },
+          }),
+          signal,
+        },
+        orgCaller,
+        throwingServer,
+      );
+      const parsed = z
+        .object({ error: z.object({ code: z.number(), message: z.string() }) })
+        .parse(res.body);
+      assert.strictEqual(parsed.error.code, MCP_RPC_ERROR.server);
+      assert.ok(!parsed.error.message.includes('secret'));
+    }
+
+    // Modern era (2026-07-28) includes resultType: 'complete' on tasks/get, tasks/result, tasks/cancel
+    const now = new Date().toISOString();
+    const record: McpTaskRecord = {
+      taskId: 'rev-modern',
+      status: 'completed',
+      createdAt: now,
+      lastUpdatedAt: now,
+      ttl: 60_000,
+    };
+    const modernStore: McpTaskStore<TestCaller> = {
+      async getTask() {
+        return record;
+      },
+      async getTaskResult() {
+        return { state: 'ready', result: normalizeToolOutput({ ok: true }) };
+      },
+      async cancelTask() {
+        return { state: 'cancelled', task: { ...record, status: 'cancelled' } };
+      },
+    };
+    const modernServer = createMcpServer({
+      name: 'modern-tasks',
+      version: '0.1.0',
+      instructions: '',
+      tools: [],
+      taskStore: modernStore,
+    });
+    const modernMeta = {
+      [META_PROTOCOL_VERSION]: MCP_MODERN_VERSION,
+      [META_CLIENT_CAPABILITIES]: {},
+    };
+
+    for (const method of ['tasks/get', 'tasks/result', 'tasks/cancel'] as const) {
+      const res = await handleMcpMessage(
+        {
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: `modern-${method}`,
+            method,
+            params: { taskId: 'rev-modern', _meta: modernMeta },
+          }),
+          headers: new Headers({
+            'MCP-Protocol-Version': MCP_MODERN_VERSION,
+            'Mcp-Method': method,
+          }),
+          signal,
+        },
+        orgCaller,
+        modernServer,
+      );
+      assert.strictEqual(
+        z.object({ result: z.object({ resultType: z.literal('complete') }) }).parse(res.body)
+          .result.resultType,
+        'complete',
+      );
+    }
   });
 });

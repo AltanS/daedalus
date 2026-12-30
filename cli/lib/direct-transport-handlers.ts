@@ -20,11 +20,18 @@ import { getRawDb } from '#drizzle/tenant-db';
 import { eq } from 'drizzle-orm';
 import { listApiKeys, adminRevokeApiKey } from '#app/models/api-keys.server';
 import {
+  PlaygroundError,
+  addPlaygroundComment,
   archivePlayground,
+  getPlaygroundBySlug,
   getPlaygroundFeedback,
+  getRevisionHtml,
   listPlaygrounds,
+  listRevisions,
   publishStaticPlayground,
   registerLiveApp,
+  requestPlaygroundReview,
+  resolvePlaygroundComment,
 } from '#app/models/playgrounds.server';
 import { buildPlaygroundUrls } from '#app/lib/playground-security.server';
 import { CONFIG } from '#app/config';
@@ -51,7 +58,12 @@ import {
   countOrgMembersAdmin,
   deleteOrgAdmin,
 } from '#app/models/orgs-admin.server';
-import { CliApiError, singleQueryParam, type DirectTransport } from './transport';
+import {
+  CliApiError,
+  singleQueryParam,
+  type DirectQuery,
+  type DirectTransport,
+} from './transport';
 import { z } from 'zod';
 
 /** Body accepted by `PATCH /api/v1/users/:id`. */
@@ -62,6 +74,84 @@ const patchUserBodySchema = z.object({
 
 /** Body accepted by `POST /api/v1/admin/db/query`. */
 const sqlQueryBodySchema = z.object({ sql: z.string() });
+
+const createPlaygroundBodySchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('static'),
+    slug: z.string().trim().min(3).max(63).optional(),
+    title: z.string().trim().min(1).max(200),
+    html: z.string().min(1),
+    summary: z.string().max(1000).optional(),
+    project: z.string().trim().max(100).optional(),
+    tags: z.array(z.string().trim().min(1).max(48)).max(20).optional(),
+    changelog: z.string().max(500).optional(),
+    sourceMachine: z.string().trim().max(120).optional(),
+    sourceAgent: z.string().trim().max(120).optional(),
+    sourceSession: z.string().trim().max(120).optional(),
+    ttlDays: z.number().int().min(1).max(365).optional(),
+  }),
+  z.object({
+    kind: z.literal('live'),
+    slug: z.string().trim().min(3).max(63).optional(),
+    title: z.string().trim().min(1).max(200),
+    targetUrl: z.string().trim().min(1),
+    summary: z.string().max(1000).optional(),
+    project: z.string().trim().max(100).optional(),
+    tags: z.array(z.string().trim().min(1).max(48)).max(20).optional(),
+    stopHint: z.string().trim().max(300).optional(),
+    sourceMachine: z.string().trim().max(120).optional(),
+    sourceAgent: z.string().trim().max(120).optional(),
+    sourceSession: z.string().trim().max(120).optional(),
+    ttlDays: z.number().int().min(1).max(365).optional(),
+  }),
+]);
+
+const requestReviewBodySchema = z.object({
+  prompt: z.string().max(2000).default(''),
+});
+
+const addCommentBodySchema = z.object({
+  body: z.string().trim().min(1).max(10_000),
+  version: z.number().int().positive().optional(),
+  viewport: z.enum(['full', 'desktop', 'tablet', 'mobile']).optional(),
+});
+
+const resolveCommentBodySchema = z.object({
+  resolved: z.boolean(),
+});
+
+async function runPlaygroundHandler<TResult>(fn: () => Promise<TResult>): Promise<TResult> {
+  try {
+    return await fn();
+  } catch (cause) {
+    if (cause instanceof PlaygroundError) {
+      throw new CliApiError(cause.message, cause.status);
+    }
+    throw cause;
+  }
+}
+
+async function resolveOrgForQuery(query: DirectQuery) {
+  const orgSlug = singleQueryParam(query, 'org') ?? 'default';
+  const org = await getRawDb().query.organizations.findFirst({
+    where: eq(organizations.slug, orgSlug),
+  });
+  if (!org) throw new CliApiError(`organization not found: ${orgSlug}`, 404);
+  return org;
+}
+
+async function resolveOptionalOrgId(orgParam: string | undefined): Promise<string | undefined> {
+  if (!orgParam) return undefined;
+  const org = await getOrgByIdOrSlug(orgParam);
+  if (!org) throw new CliApiError(`organization not found: ${orgParam}`, 404);
+  return org.id;
+}
+
+function parsePositiveIntParam(raw: string | undefined): number | undefined {
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  return parsed > 0 ? parsed : undefined;
+}
 
 export function registerDirectTransportHandlers(direct: DirectTransport): void {
   // ---------------------------------------------------------------------------
@@ -91,132 +181,220 @@ export function registerDirectTransportHandlers(direct: DirectTransport): void {
   // Playgrounds
   // ---------------------------------------------------------------------------
 
-  direct.register('GET', '/api/v1/playgrounds', async ({ query }) => {
-    const slug = singleQueryParam(query, 'org') ?? 'default';
-    const org = await getRawDb().query.organizations.findFirst({
-      where: eq(organizations.slug, slug),
-    });
-    if (!org) throw new CliApiError('organization not found', 404);
-    const pagination = parsePaginationParams(query);
-    const kindParam = singleQueryParam(query, 'kind');
-    const kind = kindParam === 'static' || kindParam === 'live' ? kindParam : undefined;
-    const { rows, total } = await listPlaygrounds(
-      { orgId: org.id },
-      {
-        kind,
-        project: singleQueryParam(query, 'project'),
-        search: singleQueryParam(query, 'search'),
-        waitingReview: singleQueryParam(query, 'waitingReview') === 'true' ? true : undefined,
-        includeArchived: singleQueryParam(query, 'includeArchived') === 'true',
+  direct.register('GET', '/api/v1/playgrounds', async ({ query }) =>
+    runPlaygroundHandler(async () => {
+      const org = await resolveOrgForQuery(query);
+      const pagination = parsePaginationParams(query);
+      const kindParam = singleQueryParam(query, 'kind');
+      const kind = kindParam === 'static' || kindParam === 'live' ? kindParam : undefined;
+      const keepForeverParam = singleQueryParam(query, 'keepForever');
+      const keepForever =
+        keepForeverParam === 'true'
+          ? true
+          : keepForeverParam === 'false'
+            ? false
+            : undefined;
+      const { rows, total } = await listPlaygrounds(
+        { orgId: org.id },
+        {
+          kind,
+          project: singleQueryParam(query, 'project'),
+          search: singleQueryParam(query, 'search'),
+          waitingReview: singleQueryParam(query, 'waitingReview') === 'true' ? true : undefined,
+          keepForever,
+          includeArchived: singleQueryParam(query, 'includeArchived') === 'true',
+          limit: pagination.limit,
+          offset: pagination.offset,
+        },
+      );
+      const data = rows.map((row) => {
+        const urls = buildPlaygroundUrls({
+          appUrl: CONFIG.app.url,
+          previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
+          orgSlug: org.slug,
+          slug: row.slug,
+        });
+        return Object.assign({}, row, urls);
+      });
+      return {
+        data,
+        total,
         limit: pagination.limit,
         offset: pagination.offset,
-      },
-    );
-    const data = rows.map((row) => {
-      const urls = buildPlaygroundUrls({
-        appUrl: CONFIG.app.url,
-        previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
-        orgSlug: org.slug,
-        slug: row.slug,
-      });
-      return Object.assign({}, row, urls);
-    });
-    return {
-      data,
-      total,
-      limit: pagination.limit,
-      offset: pagination.offset,
-    };
-  });
+      };
+    }),
+  );
 
-  direct.register('POST', '/api/v1/playgrounds', async ({ query, body }) => {
-    const slug = singleQueryParam(query, 'org') ?? 'default';
-    const org = await getRawDb().query.organizations.findFirst({
-      where: eq(organizations.slug, slug),
-    });
-    if (!org) throw new CliApiError('organization not found', 404);
+  direct.register('POST', '/api/v1/playgrounds', async ({ query, body }) =>
+    runPlaygroundHandler(async () => {
+      const org = await resolveOrgForQuery(query);
+      const parsed = createPlaygroundBodySchema.safeParse(body);
+      if (!parsed.success) {
+        throw new CliApiError(z.prettifyError(parsed.error), 400);
+      }
 
-    const parsed = z
-      .discriminatedUnion('kind', [
-        z.object({
-          kind: z.literal('static'),
-          title: z.string(),
-          html: z.string(),
-          slug: z.string().optional(),
-          project: z.string().optional(),
-          summary: z.string().optional(),
-          changelog: z.string().optional(),
-          sourceMachine: z.string().optional(),
-          sourceAgent: z.string().optional(),
-        }),
-        z.object({
-          kind: z.literal('live'),
-          title: z.string(),
-          targetUrl: z.string(),
-          slug: z.string().optional(),
-          project: z.string().optional(),
-          stopHint: z.string().optional(),
-          sourceMachine: z.string().optional(),
-          sourceAgent: z.string().optional(),
-        }),
-      ])
-      .parse(body);
+      if (parsed.data.kind === 'static') {
+        const res = await publishStaticPlayground({ orgId: org.id }, parsed.data);
+        return {
+          playground: res.playground,
+          revision: res.revision,
+          deduplicated: res.deduplicated,
+          ...buildPlaygroundUrls({
+            appUrl: CONFIG.app.url,
+            previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
+            orgSlug: org.slug,
+            slug: res.playground.slug,
+          }),
+        };
+      }
 
-    if (parsed.kind === 'static') {
-      const res = await publishStaticPlayground({ orgId: org.id }, parsed);
+      const pg = await registerLiveApp({ orgId: org.id }, parsed.data);
       return {
-        playground: res.playground,
-        revision: res.revision,
-        deduplicated: res.deduplicated,
+        playground: pg,
         ...buildPlaygroundUrls({
           appUrl: CONFIG.app.url,
           previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
           orgSlug: org.slug,
-          slug: res.playground.slug,
+          slug: pg.slug,
         }),
       };
-    }
+    }),
+  );
 
-    const pg = await registerLiveApp({ orgId: org.id }, parsed);
-    return {
-      playground: pg,
-      ...buildPlaygroundUrls({
+  direct.register('GET', '/api/v1/playgrounds/:slug/feedback', async ({ params, query }) =>
+    runPlaygroundHandler(async () => {
+      const org = await resolveOrgForQuery(query);
+      const version = parsePositiveIntParam(singleQueryParam(query, 'version'));
+      const feedback = await getPlaygroundFeedback({ orgId: org.id }, params['slug']!, version);
+      return {
+        ...feedback,
+        ...buildPlaygroundUrls({
+          appUrl: CONFIG.app.url,
+          previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
+          orgSlug: org.slug,
+          slug: feedback.playground.slug,
+          version: feedback.version,
+        }),
+      };
+    }),
+  );
+
+  direct.register('POST', '/api/v1/playgrounds/:slug/feedback', async ({ params, query, body }) =>
+    runPlaygroundHandler(async () => {
+      const org = await resolveOrgForQuery(query);
+      const parsed = requestReviewBodySchema.safeParse(body ?? {});
+      if (!parsed.success) {
+        throw new CliApiError(z.prettifyError(parsed.error), 400);
+      }
+      const { playground, review } = await requestPlaygroundReview(
+        { orgId: org.id },
+        params['slug']!,
+        parsed.data.prompt,
+      );
+      return {
+        review,
+        ...buildPlaygroundUrls({
+          appUrl: CONFIG.app.url,
+          previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
+          orgSlug: org.slug,
+          slug: playground.slug,
+          version: review.version,
+        }),
+      };
+    }),
+  );
+
+  direct.register('POST', '/api/v1/playgrounds/:slug/comments', async ({ params, query, body }) =>
+    runPlaygroundHandler(async () => {
+      const org = await resolveOrgForQuery(query);
+      const parsed = addCommentBodySchema.safeParse(body);
+      if (!parsed.success) {
+        throw new CliApiError(z.prettifyError(parsed.error), 400);
+      }
+      const comment = await addPlaygroundComment(
+        { orgId: org.id },
+        {
+          slug: params['slug']!,
+          body: parsed.data.body,
+          authorType: 'agent',
+          authorName: 'cli',
+          version: parsed.data.version,
+          viewport: parsed.data.viewport ?? null,
+        },
+      );
+      return { comment };
+    }),
+  );
+
+  direct.register(
+    'PATCH',
+    '/api/v1/playgrounds/:slug/comments/:commentId',
+    async ({ params, query, body }) =>
+      runPlaygroundHandler(async () => {
+        const org = await resolveOrgForQuery(query);
+        const parsed = resolveCommentBodySchema.safeParse(body);
+        if (!parsed.success) {
+          throw new CliApiError(z.prettifyError(parsed.error), 400);
+        }
+        const comment = await resolvePlaygroundComment(
+          { orgId: org.id },
+          params['slug']!,
+          params['commentId']!,
+          parsed.data.resolved,
+        );
+        return { comment };
+      }),
+  );
+
+  direct.register('GET', '/api/v1/playgrounds/:slug', async ({ params, query }) =>
+    runPlaygroundHandler(async () => {
+      const org = await resolveOrgForQuery(query);
+      const slug = params['slug']!;
+      const pg = await getPlaygroundBySlug({ orgId: org.id }, slug);
+      if (!pg) throw new CliApiError(`playground not found: ${slug}`, 404);
+
+      const includeHtml = singleQueryParam(query, 'includeHtml') === 'true';
+      const parsedVersion = parsePositiveIntParam(singleQueryParam(query, 'version'));
+      const revisions = pg.kind === 'static' ? await listRevisions({ orgId: org.id }, pg.id) : [];
+      const htmlRev =
+        includeHtml && pg.kind === 'static'
+          ? await getRevisionHtml({ orgId: org.id }, pg.id, parsedVersion ?? pg.currentVersion)
+          : null;
+      const urls = buildPlaygroundUrls({
         appUrl: CONFIG.app.url,
         previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
         orgSlug: org.slug,
         slug: pg.slug,
-      }),
-    };
-  });
+        version: parsedVersion,
+      });
 
-  direct.register('GET', '/api/v1/playgrounds/:slug/feedback', async ({ params, query }) => {
-    const orgSlug = singleQueryParam(query, 'org') ?? 'default';
-    const org = await getRawDb().query.organizations.findFirst({
-      where: eq(organizations.slug, orgSlug),
-    });
-    if (!org) throw new CliApiError('organization not found', 404);
-    const feedback = await getPlaygroundFeedback({ orgId: org.id }, params['slug']!);
-    return {
-      ...feedback,
-      ...buildPlaygroundUrls({
-        appUrl: CONFIG.app.url,
-        previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
-        orgSlug: org.slug,
-        slug: feedback.playground.slug,
-        version: feedback.version,
-      }),
-    };
-  });
+      if (includeHtml) {
+        return {
+          playground: pg,
+          revisions,
+          html: htmlRev?.purgedAt ? null : (htmlRev?.html ?? null),
+          viewUrl: urls.viewUrl,
+          previewUrl: urls.previewUrl,
+          downloadUrl: urls.downloadUrl,
+        };
+      }
+      return {
+        playground: pg,
+        revisions,
+        viewUrl: urls.viewUrl,
+        previewUrl: urls.previewUrl,
+        downloadUrl: urls.downloadUrl,
+      };
+    }),
+  );
 
-  direct.register('DELETE', '/api/v1/playgrounds/:slug', async ({ params, query }) => {
-    const orgSlug = singleQueryParam(query, 'org') ?? 'default';
-    const org = await getRawDb().query.organizations.findFirst({
-      where: eq(organizations.slug, orgSlug),
-    });
-    if (!org) throw new CliApiError('organization not found', 404);
-    const playground = await archivePlayground({ orgId: org.id }, params['slug']!);
-    return { playground };
-  });
+  direct.register('DELETE', '/api/v1/playgrounds/:slug', async ({ params, query }) =>
+    runPlaygroundHandler(async () => {
+      const org = await resolveOrgForQuery(query);
+      const playground = await archivePlayground({ orgId: org.id }, params['slug']!);
+      return { playground };
+    }),
+  );
 
   // ---------------------------------------------------------------------------
   // Workflow routes — static routes MUST be registered before dynamic :id routes
@@ -224,7 +402,7 @@ export function registerDirectTransportHandlers(direct: DirectTransport): void {
 
   // GET /api/v1/workflows
   direct.register('GET', '/api/v1/workflows', async ({ query }) => {
-    const orgId = singleQueryParam(query, 'org');
+    const orgId = await resolveOptionalOrgId(singleQueryParam(query, 'org'));
     const status = singleQueryParam(query, 'status');
     const type = singleQueryParam(query, 'type');
     const pagination = parsePaginationParams(query);
@@ -234,7 +412,7 @@ export function registerDirectTransportHandlers(direct: DirectTransport): void {
 
   // GET /api/v1/workflows/stats  (before :id)
   direct.register('GET', '/api/v1/workflows/stats', async ({ query }) => {
-    const orgId = singleQueryParam(query, 'org');
+    const orgId = await resolveOptionalOrgId(singleQueryParam(query, 'org'));
     return getWorkflowStats(orgId);
   });
 
@@ -309,6 +487,7 @@ export function registerDirectTransportHandlers(direct: DirectTransport): void {
   // GET /api/v1/users/:id
   direct.register('GET', '/api/v1/users/:id', async ({ params }) => {
     const id = parseInt(params['id']!, 10);
+    if (Number.isNaN(id)) throw new CliApiError('invalid user id', 400);
     const user = await getUserByIdAdmin(id);
     if (!user) throw new CliApiError('user not found', 404);
     return { user };
@@ -317,6 +496,7 @@ export function registerDirectTransportHandlers(direct: DirectTransport): void {
   // PATCH /api/v1/users/:id
   direct.register('PATCH', '/api/v1/users/:id', async ({ params, body }) => {
     const id = parseInt(params['id']!, 10);
+    if (Number.isNaN(id)) throw new CliApiError('invalid user id', 400);
     const fields = patchUserBodySchema.parse(body);
     const user = await patchUserAdmin(id, fields);
     if (!user) throw new CliApiError('user not found', 404);

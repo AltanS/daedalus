@@ -17,17 +17,29 @@ import {
   updateLastUsedAt,
   type SelectApiKeyPublic,
 } from '#app/models/api-keys.server';
-import { getOrganizationBySlug } from '#app/models/organizations.server';
+import { getOrganizationById, getOrganizationBySlug } from '#app/models/organizations.server';
+
+const BEARER_HEADER_PATTERN = /^bearer\s+(\S+)$/i;
 
 export interface ApiKeyAuth {
   apiKey: SelectApiKeyPublic;
   ctx: TenantCtx;
   /**
-   * True when the key was verified via requireSuperadminApiKey — the
-   * creating user has isSuperadmin=true. Used by assertOrgAccess to
-   * bypass the org-membership check for cross-org operations.
+   * True when the creating user has isSuperadmin=true. Used by
+   * assertOrgAccess to bypass the org-membership check for cross-org
+   * operations.
    */
   isSuperadmin: boolean;
+  /**
+   * True for synthetic in-process callers (such as local stdio MCP) that are
+   * not backed by an `api_keys` row in PostgreSQL.
+   */
+  isSynthetic?: boolean;
+}
+
+export interface ApiOrgScope {
+  readonly orgId: string;
+  readonly orgSlug: string;
 }
 
 /**
@@ -45,9 +57,9 @@ export function extractBearerToken(request: Request): string | null {
 }
 
 export function parseBearerHeader(header: string | null | undefined): string | null {
-  if (!header?.startsWith('Bearer ')) return null;
-  const token = header.slice('Bearer '.length).trim();
-  return token.length > 0 ? token : null;
+  if (!header) return null;
+  const match = BEARER_HEADER_PATTERN.exec(header.trim());
+  return match?.[1] ?? null;
 }
 
 export type BearerAuthResult =
@@ -65,10 +77,10 @@ async function lookupIsSuperadmin(createdBy: number | null): Promise<boolean> {
 }
 
 /**
- * Verify a raw Bearer token, check revocation, update lastUsedAt, and resolve
- * whether the creating user has superadmin privileges. Never throws HTTP
- * Responses — returns a discriminated result for non-React-Router surfaces
- * (such as the Express MCP endpoint).
+ * Verify a raw Bearer token, check revocation and expiry, update lastUsedAt,
+ * and resolve whether the creating user has superadmin privileges. Never throws
+ * HTTP Responses — returns a discriminated result shared by both REST routes
+ * and non-React-Router surfaces (such as the Express MCP endpoint).
  */
 export async function authenticateBearerToken(token: string | null): Promise<BearerAuthResult> {
   if (!token) {
@@ -84,6 +96,10 @@ export async function authenticateBearerToken(token: string | null): Promise<Bea
     return { ok: false, status: 403, message: 'api key has been revoked' };
   }
 
+  if (apiKey.expiresAt !== null && apiKey.expiresAt.getTime() <= Date.now()) {
+    return { ok: false, status: 401, message: 'api key has expired' };
+  }
+
   await updateLastUsedAt(apiKey.id);
   const isSuperadmin = await lookupIsSuperadmin(apiKey.createdBy);
 
@@ -93,49 +109,34 @@ export async function authenticateBearerToken(token: string | null): Promise<Bea
   };
 }
 
-async function authenticate(request: Request): Promise<Omit<ApiKeyAuth, 'isSuperadmin'>> {
-  const token = extractBearerToken(request);
-  if (!token) {
-    throw jsonError(401, 'unauthorized');
+async function authenticate(request: Request): Promise<ApiKeyAuth> {
+  const result = await authenticateBearerToken(extractBearerToken(request));
+  if (!result.ok) {
+    throw jsonError(result.status, result.message);
   }
-
-  const apiKey = await verifyApiKey(token);
-  if (!apiKey) {
-    throw jsonError(401, 'unauthorized');
-  }
-
-  if (apiKey.revoked === true) {
-    throw jsonError(403, 'api key has been revoked');
-  }
-
-  await updateLastUsedAt(apiKey.id);
-
-  return { apiKey, ctx: { orgId: apiKey.organizationId } };
+  return result.auth;
 }
 
 /**
- * Verify Bearer token, check revocation, update lastUsedAt.
- * Returns the full key record, a TenantCtx derived from it, and isSuperadmin=false.
+ * Verify Bearer token, check revocation and expiry, update lastUsedAt, and
+ * resolve creator superadmin status.
  */
 export async function requireApiKey(request: Request): Promise<ApiKeyAuth> {
-  const base = await authenticate(request);
-  return { ...base, isSuperadmin: false };
+  return authenticate(request);
 }
 
 /**
- * Verifies the Bearer token and additionally checks the key's creator has
- * isSuperadmin=true. Requires a join from api_keys → users.
- * Throws 403 if the key is valid but not superadmin.
- * Returns isSuperadmin=true on success.
+ * Verifies the Bearer token and additionally requires the key's creator to have
+ * isSuperadmin=true. Throws 403 if the key is valid but not superadmin.
  */
 export async function requireSuperadminApiKey(request: Request): Promise<ApiKeyAuth> {
-  const base = await authenticate(request);
+  const auth = await authenticate(request);
 
-  if (!(await lookupIsSuperadmin(base.apiKey.createdBy))) {
+  if (!auth.isSuperadmin) {
     throw jsonError(403, 'this endpoint requires a superadmin API key');
   }
 
-  return { ...base, isSuperadmin: true };
+  return auth;
 }
 
 /**
@@ -163,6 +164,30 @@ export async function resolveOrgSlug(slug: string | undefined): Promise<string> 
   }
 
   return org.id;
+}
+
+/**
+ * Resolve the effective organization scope for an API request.
+ *
+ * When `?org=<slug>` is supplied, resolves the slug and enforces
+ * `assertOrgAccess(auth, orgId)` (allowing superadmin cross-org access while
+ * blocking mismatched org-scoped keys). Otherwise defaults to the API key's
+ * own organization.
+ */
+export async function resolveApiOrgScope(
+  request: Request,
+  auth: ApiKeyAuth,
+): Promise<ApiOrgScope> {
+  const url = new URL(request.url);
+  const orgParam = url.searchParams.get('org')?.trim();
+  if (orgParam && orgParam.length > 0) {
+    const orgId = await resolveOrgSlug(orgParam);
+    assertOrgAccess(auth, orgId);
+    return { orgId, orgSlug: orgParam };
+  }
+
+  const org = await getOrganizationById(auth.ctx.orgId);
+  return { orgId: auth.ctx.orgId, orgSlug: org?.slug ?? 'default' };
 }
 
 /**

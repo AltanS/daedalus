@@ -42,7 +42,7 @@ function getOrgNavigationItems(orgSlug: string): NavigationItem[] {
   return [
     { name: 'Playgrounds', to: `/org/${orgSlug}/playgrounds`, icon: FileCode2 },
     { name: 'Dashboard', to: `/org/${orgSlug}/dashboard`, icon: HomeIcon },
-    { name: 'Workflows', to: `/org/${orgSlug}/workflows`, icon: Workflow },
+    { name: 'Workflows', to: `/org/${orgSlug}/workflows`, icon: Workflow, orgAdminOnly: true },
     { name: 'Users', to: `/org/${orgSlug}/users`, icon: Users, orgAdminOnly: true },
   ];
 }
@@ -57,19 +57,24 @@ function Logo({ orgSlug, isSuperContext }: { orgSlug?: string; isSuperContext?: 
   const { state } = useSidebar();
   const isCollapsed = state === 'collapsed';
 
-  // Logo links to: org dashboard > super orgs > select org
+  // Logo links to: org playgrounds > super orgs > dashboard
   const linkTo = orgSlug
     ? `/org/${orgSlug}/playgrounds`
     : isSuperContext
       ? '/super/orgs'
-      : '/select-org';
+      : '/dashboard';
 
   return (
-    <Link to={linkTo} className="flex items-center gap-3 transition-all duration-200 ease-in-out hover:opacity-80 px-4">
+    <Link
+      to={linkTo}
+      className="flex items-center gap-3 transition-all duration-200 ease-in-out hover:opacity-80 px-4"
+    >
       <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sidebar-primary">
         <Layers className="h-5 w-5 text-sidebar-primary-foreground" />
       </div>
-      {!isCollapsed && <span className="text-lg font-semibold text-sidebar-foreground">Daedalus</span>}
+      {!isCollapsed && (
+        <span className="text-lg font-semibold text-sidebar-foreground">Daedalus</span>
+      )}
     </Link>
   );
 }
@@ -104,11 +109,10 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
         {/* Superadmin Navigation (when on /super/* routes) */}
         {isSuperContext && isSuperadmin && (
           <>
-            {/* Back to Org button */}
             <SidebarGroup>
               <SidebarMenu>
                 <SidebarMenuItem>
-                  <SidebarMenuButton asChild>
+                  <SidebarMenuButton asChild tooltip="Back to Dashboard">
                     <Link to="/dashboard" className="text-muted-foreground">
                       <ArrowLeft />
                       <span>Back to Dashboard</span>
@@ -128,7 +132,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
                   const isActive = location.pathname === item.to;
                   return (
                     <SidebarMenuItem key={item.name}>
-                      <SidebarMenuButton asChild isActive={isActive}>
+                      <SidebarMenuButton asChild isActive={isActive} tooltip={item.name}>
                         <Link to={item.to}>
                           {item.icon && <item.icon />}
                           <span>{item.name}</span>
@@ -150,10 +154,11 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
               {orgNavigationItems.map((item) => {
                 // Skip org admin items for non-admins
                 if (item.orgAdminOnly && !isAdmin) return null;
-                const isActive = location.pathname === item.to || location.pathname.startsWith(item.to + '/');
+                const isActive =
+                  location.pathname === item.to || location.pathname.startsWith(item.to + '/');
                 return (
                   <SidebarMenuItem key={item.name}>
-                    <SidebarMenuButton asChild isActive={isActive}>
+                    <SidebarMenuButton asChild isActive={isActive} tooltip={item.name}>
                       <Link to={item.to}>
                         {item.icon && <item.icon />}
                         <span>{item.name}</span>
@@ -180,7 +185,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
                   const isActive = location.pathname === item.to;
                   return (
                     <SidebarMenuItem key={item.name}>
-                      <SidebarMenuButton asChild isActive={isActive}>
+                      <SidebarMenuButton asChild isActive={isActive} tooltip={item.name}>
                         <Link to={item.to}>
                           {item.icon && <item.icon />}
                           <span>{item.name}</span>
@@ -194,28 +199,34 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
           </>
         )}
       </SidebarContent>
-      <SidebarFooter>
-        <SidebarMenu>
-          {orgSlug && (
+      {!isSuperContext && (
+        <SidebarFooter>
+          <SidebarMenu>
+            {orgSlug && (
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  asChild
+                  isActive={location.pathname === `/org/${orgSlug}/settings`}
+                  tooltip="Settings"
+                >
+                  <Link to={`/org/${orgSlug}/settings`}>
+                    <Settings />
+                    <span>Settings</span>
+                  </Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            )}
             <SidebarMenuItem>
-              <SidebarMenuButton asChild isActive={location.pathname === `/org/${orgSlug}/settings`}>
-                <Link to={`/org/${orgSlug}/settings`}>
-                  <Settings />
-                  <span>Settings</span>
+              <SidebarMenuButton asChild tooltip="Switch Org">
+                <Link to="/dashboard">
+                  <Building2 />
+                  <span>Switch Org</span>
                 </Link>
               </SidebarMenuButton>
             </SidebarMenuItem>
-          )}
-          <SidebarMenuItem>
-            <SidebarMenuButton asChild>
-              <Link to="/dashboard">
-                <Building2 />
-                <span>Switch Org</span>
-              </Link>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        </SidebarMenu>
-      </SidebarFooter>
+          </SidebarMenu>
+        </SidebarFooter>
+      )}
       <SidebarRail />
     </Sidebar>
   );

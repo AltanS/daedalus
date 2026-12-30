@@ -1,6 +1,9 @@
 import type { Route } from './+types/dashboard';
-import { tenantContext, orgContext } from '#app/middleware/context';
+import { Link } from 'react-router';
+import { Clock, FileCode2, Globe } from 'lucide-react';
+import { orgContext, tenantContext } from '#app/middleware/context';
 import { getUser } from '#app/middleware/helpers';
+import { listPlaygrounds } from '#app/models/playgrounds.server';
 import { RouteErrorBoundary } from '#app/components/route-error-boundary';
 
 export { RouteErrorBoundary as ErrorBoundary };
@@ -9,10 +12,30 @@ export const handle = {
   title: 'Dashboard',
 };
 
+export function meta({ loaderData }: Route.MetaArgs) {
+  const orgName = loaderData?.org?.name;
+  return [{ title: orgName ? `${orgName} | Daedalus` : 'Dashboard | Daedalus' }];
+}
+
 export async function loader({ context }: Route.LoaderArgs) {
   const user = getUser(context);
   const tenant = context.get(tenantContext);
   const org = context.get(orgContext);
+
+  let counts = { active: 0, waitingReview: 0, liveOnline: 0 };
+  if (tenant) {
+    const ctx = { orgId: tenant.orgId };
+    const [activeRes, waitingRes, liveRes] = await Promise.all([
+      listPlaygrounds(ctx, { limit: 1 }),
+      listPlaygrounds(ctx, { waitingReview: true, limit: 1 }),
+      listPlaygrounds(ctx, { kind: 'live', limit: 100 }),
+    ]);
+    counts = {
+      active: activeRes.total,
+      waitingReview: waitingRes.total,
+      liveOnline: liveRes.rows.filter((r) => r.healthStatus === 'online').length,
+    };
+  }
 
   return {
     user: {
@@ -25,24 +48,66 @@ export async function loader({ context }: Route.LoaderArgs) {
       ? {
           orgRole: tenant.orgRole,
           permissions: tenant.permissions,
+          isAdmin:
+            tenant.isSuperadmin || tenant.orgRole === 'owner' || tenant.orgRole === 'admin',
         }
       : null,
     org: org ? { id: org.id, name: org.name, slug: org.slug } : null,
+    counts,
   };
 }
 
 export default function OrgDashboard({ loaderData }: Route.ComponentProps) {
-  const { user, tenant, org } = loaderData;
+  const { user, tenant, org, counts } = loaderData;
+  const orgSlug = org?.slug ?? '';
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-          Dashboard
-        </h1>
-        <p className="mt-1 text-zinc-600 dark:text-zinc-400">
-          Welcome to {org?.name}
-        </p>
+        <h1 className="text-2xl font-bold text-zinc-900 dark:text-zinc-100">Dashboard</h1>
+        <p className="mt-1 text-zinc-600 dark:text-zinc-400">Welcome to {org?.name}</p>
+      </div>
+
+      {/* Live Playground Metrics */}
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Link
+          to={`/org/${orgSlug}/playgrounds`}
+          className="rounded-lg border border-zinc-200 bg-white p-5 transition-colors hover:border-zinc-300 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:border-zinc-600"
+        >
+          <div className="flex items-center justify-between text-sm text-zinc-500 dark:text-zinc-400">
+            <span>Active Playgrounds</span>
+            <FileCode2 className="h-4 w-4" />
+          </div>
+          <p className="mt-2 text-3xl font-bold text-zinc-900 dark:text-zinc-100">
+            {counts.active}
+          </p>
+        </Link>
+
+        <Link
+          to={`/org/${orgSlug}/playgrounds?tab=review`}
+          className="rounded-lg border border-zinc-200 bg-white p-5 transition-colors hover:border-zinc-300 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:border-zinc-600"
+        >
+          <div className="flex items-center justify-between text-sm text-zinc-500 dark:text-zinc-400">
+            <span>Waiting Review</span>
+            <Clock className="h-4 w-4 text-amber-500" />
+          </div>
+          <p className="mt-2 text-3xl font-bold text-zinc-900 dark:text-zinc-100">
+            {counts.waitingReview}
+          </p>
+        </Link>
+
+        <Link
+          to={`/org/${orgSlug}/playgrounds?tab=live`}
+          className="rounded-lg border border-zinc-200 bg-white p-5 transition-colors hover:border-zinc-300 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:border-zinc-600"
+        >
+          <div className="flex items-center justify-between text-sm text-zinc-500 dark:text-zinc-400">
+            <span>Live Online</span>
+            <Globe className="h-4 w-4 text-emerald-500" />
+          </div>
+          <p className="mt-2 text-3xl font-bold text-zinc-900 dark:text-zinc-100">
+            {counts.liveOnline}
+          </p>
+        </Link>
       </div>
 
       <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
@@ -101,30 +166,32 @@ export default function OrgDashboard({ loaderData }: Route.ComponentProps) {
             Quick Actions
           </h2>
           <div className="space-y-2">
-            <a
-              href={`/org/${org?.slug}/playgrounds`}
+            <Link
+              to={`/org/${orgSlug}/playgrounds`}
               className="block rounded-md bg-zinc-100 px-4 py-2 text-sm text-zinc-900 hover:bg-zinc-200 dark:bg-zinc-700 dark:text-zinc-100 dark:hover:bg-zinc-600"
             >
               Open Playgrounds
-            </a>
-            <a
-              href={`/org/${org?.slug}/users`}
-              className="block rounded-md bg-zinc-100 px-4 py-2 text-sm text-zinc-900 hover:bg-zinc-200 dark:bg-zinc-700 dark:text-zinc-100 dark:hover:bg-zinc-600"
-            >
-              Users
-            </a>
-            <a
-              href={`/org/${org?.slug}/settings`}
+            </Link>
+            {tenant?.isAdmin && (
+              <Link
+                to={`/org/${orgSlug}/users`}
+                className="block rounded-md bg-zinc-100 px-4 py-2 text-sm text-zinc-900 hover:bg-zinc-200 dark:bg-zinc-700 dark:text-zinc-100 dark:hover:bg-zinc-600"
+              >
+                Users
+              </Link>
+            )}
+            <Link
+              to={`/org/${orgSlug}/settings`}
               className="block rounded-md bg-zinc-100 px-4 py-2 text-sm text-zinc-900 hover:bg-zinc-200 dark:bg-zinc-700 dark:text-zinc-100 dark:hover:bg-zinc-600"
             >
               Settings
-            </a>
+            </Link>
           </div>
         </div>
       </div>
 
       {/* Permissions Debug (Development) */}
-      {process.env.NODE_ENV === 'development' && tenant?.permissions && (
+      {import.meta.env.DEV && tenant?.permissions && (
         <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-700 dark:bg-zinc-800/50">
           <h3 className="mb-2 text-sm font-medium text-zinc-700 dark:text-zinc-300">
             Your Permissions (dev only)

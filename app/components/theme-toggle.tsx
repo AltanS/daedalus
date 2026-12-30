@@ -72,6 +72,7 @@ export function ThemeToggle() {
   return (
     <div className="relative" ref={menuRef}>
       <button
+        type="button"
         onClick={() => setIsOpen(!isOpen)}
         className="relative inline-flex items-center justify-center h-8 w-8 p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground rounded-lg transition-colors"
         aria-label="Theme selector"
@@ -81,7 +82,7 @@ export function ThemeToggle() {
       </button>
 
       {isOpen && (
-        <div className="absolute right-0 mt-2 w-36 rounded-md shadow-lg bg-popover border ring-1 ring-black ring-opacity-5">
+        <div className="absolute right-0 z-50 mt-2 w-36 rounded-md shadow-lg bg-popover border ring-1 ring-black/5 dark:ring-white/10">
           <div className="py-1" role="menu">
             {themes.map((themeOption) => {
               const Icon = themeOption.icon;
@@ -90,6 +91,7 @@ export function ThemeToggle() {
               return (
                 <button
                   key={themeOption.value}
+                  type="button"
                   onClick={() => {
                     setTheme(themeOption.value);
                     setIsOpen(false);

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useFetcher } from 'react-router';
 import {
   AlertDialog,
@@ -49,20 +49,23 @@ export function ConfirmAction({
   onError,
 }: ConfirmActionProps) {
   const [open, setOpen] = useState(false);
-  const fetcher = useFetcher<{ success: boolean; error?: string }>();
+  const fetcher = useFetcher<{ success?: boolean; ok?: boolean; error?: string }>();
   const isSubmitting = fetcher.state !== 'idle';
+  const prevStateRef = useRef(fetcher.state);
 
-  // Handle fetcher response
-  if (fetcher.data && fetcher.state === 'idle') {
-    if (fetcher.data.success) {
-      if (open) {
-        setOpen(false);
-        onSuccess?.();
-      }
+  useEffect(() => {
+    const wasBusy = prevStateRef.current !== 'idle';
+    prevStateRef.current = fetcher.state;
+    if (!wasBusy || fetcher.state !== 'idle' || !fetcher.data) return;
+
+    if (fetcher.data.success || fetcher.data.ok) {
+      // oxlint-disable-next-line react/set-state-in-effect -- close confirmation dialog after fetcher completes
+      setOpen(false);
+      onSuccess?.();
     } else if (fetcher.data.error) {
       onError?.(fetcher.data.error);
     }
-  }
+  }, [fetcher.state, fetcher.data, onSuccess, onError]);
 
   const handleConfirm = () => {
     const form = new FormData();
@@ -81,7 +84,7 @@ export function ConfirmAction({
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
         {fetcher.data?.error && (
-          <div className="text-sm text-red-600 bg-red-50 dark:bg-red-950 p-3 rounded-lg">
+          <div className="text-sm text-red-600 bg-red-50 dark:bg-red-950 dark:text-red-300 p-3 rounded-lg">
             {fetcher.data.error}
           </div>
         )}

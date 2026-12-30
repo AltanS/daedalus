@@ -295,8 +295,8 @@ export class DirectTransport implements CliTransport {
     query: QueryParams | undefined,
     body: JsonValue | undefined,
   ): Promise<TValue> {
-    const [pathOnly] = path.split('?');
-    const normalizedQuery = normalizeQuery(query);
+    const [pathOnly, rawSearch] = path.split('?');
+    const normalizedQuery = normalizeQuery(query, rawSearch);
     for (const route of this.routes) {
       if (route.method !== method) continue;
       const match = route.pattern.exec(pathOnly);
@@ -315,8 +315,21 @@ export class DirectTransport implements CliTransport {
   }
 }
 
-function normalizeQuery(query: QueryParams | undefined) {
+function normalizeQuery(query: QueryParams | undefined, rawSearch?: string) {
   const out: DirectQuery = {};
+  if (rawSearch) {
+    const searchParams = new URLSearchParams(rawSearch);
+    for (const [key, value] of searchParams.entries()) {
+      const existing = out[key];
+      if (existing === undefined) {
+        out[key] = value;
+      } else if (Array.isArray(existing)) {
+        existing.push(value);
+      } else {
+        out[key] = [existing, value];
+      }
+    }
+  }
   if (!query) return out;
   for (const [key, value] of Object.entries(query)) {
     if (value === undefined || value === null) continue;
@@ -339,7 +352,7 @@ export function createTransport(opts: CreateTransportOptions): CliTransport {
   if (opts.remote) {
     if (!opts.token) {
       throw new CliAuthError(
-        'remote mode requires an API key — set FACTORY_API_KEY or pass --token',
+        'remote mode requires an API key; set DAEDALUS_API_KEY or pass --token',
       );
     }
     return new HttpTransport(opts.remote, opts.token);

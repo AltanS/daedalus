@@ -25,6 +25,8 @@ bun run dev
 
 Open `http://localhost:3000`. Local preview subdomains work automatically via `http://<slug>.localhost:3000/` with zero `/etc/hosts` edits.
 
+In production, run both the web server (`bun run start`) and the background worker (`bun run worker`). The worker executes scheduled pg-boss jobs for hourly live server health probes and automatic expiry / archived HTML purging.
+
 ## Agent Setup (MCP & CLI)
 
 1. Create an API key for your organization:
@@ -48,6 +50,20 @@ curl -X POST \
   -H "Content-Type: text/html" \
   --data-binary @playground.html \
   "http://localhost:3000/api/v1/playgrounds/my-demo/html?title=My+Demo&project=my-repo"
+```
+
+4. Manage playgrounds from the CLI (locally or remotely with `DAEDALUS_API_KEY` and `--remote` / `--prod`):
+
+```bash
+bun run cli playground list --project=my-repo --waiting-review
+bun run cli playground get my-demo
+bun run cli playground publish ./demo.html --title "My Demo" --slug my-demo --tags ui,draft --ttl-days 14
+bun run cli playground register-live --title "Vite Dev" --target http://100.64.0.5:5173 --slug vite-dev
+bun run cli playground request-review my-demo --prompt "Check mobile spacing"
+bun run cli playground feedback my-demo
+bun run cli playground comment my-demo --body "Updated header padding" --viewport mobile
+bun run cli playground resolve-comment my-demo <comment-id>
+bun run cli playground archive my-demo
 ```
 
 ## Security Model

@@ -55,6 +55,13 @@ const TASK_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 const TASK_POLL_INTERVAL_MS = 5_000;
 
 const emptyInputSchema = z.strictObject({});
+const uuidSchema = z.string().uuid();
+
+function resolveCreatedByKeyId(caller: ApiKeyAuth): string | null {
+  if (caller.apiKey.id === 'local-stdio') return null;
+  const parsed = uuidSchema.safeParse(caller.apiKey.id);
+  return parsed.success ? parsed.data : null;
+}
 
 function toJsonValue<TValue>(value: TValue): JsonValue {
   // SAFETY: JSON round-trip normalizes Dates and strips undefined keys into a pure JsonValue.
@@ -105,15 +112,27 @@ function reviewToTaskRecord(
           ? `Changes requested (${slug} v${review.version})`
           : `Review cancelled (${slug} v${review.version})`;
 
-  return {
-    taskId: review.id,
-    status,
-    statusMessage,
-    createdAt: review.createdAt.toISOString(),
-    lastUpdatedAt: review.updatedAt.toISOString(),
-    ttl: ttlOverride ?? TASK_DEFAULT_TTL_MS,
-    pollInterval: TASK_POLL_INTERVAL_MS,
-  };
+  const baseRecord: McpTaskRecord =
+    status === 'working'
+      ? {
+          taskId: review.id,
+          status,
+          statusMessage,
+          createdAt: review.createdAt.toISOString(),
+          lastUpdatedAt: review.updatedAt.toISOString(),
+          ttl: ttlOverride ?? TASK_DEFAULT_TTL_MS,
+          pollInterval: TASK_POLL_INTERVAL_MS,
+        }
+      : {
+          taskId: review.id,
+          status,
+          statusMessage,
+          createdAt: review.createdAt.toISOString(),
+          lastUpdatedAt: review.updatedAt.toISOString(),
+          ttl: ttlOverride ?? TASK_DEFAULT_TTL_MS,
+        };
+
+  return baseRecord;
 }
 
 const defineTool = createMcpToolDefiner<ApiKeyAuth>();
@@ -147,7 +166,7 @@ const publishPlaygroundTool = defineTool({
   name: 'publish_playground',
   title: 'Publish or update a static HTML playground',
   description:
-    'Publish a self-contained single-file HTML playground (or push a new version to an existing slug). Returns stable viewUrl (review shell) and previewUrl (isolated subdomain).',
+    'Publish a self-contained single-file HTML playground (or push a new version to an existing slug). HTML is capped at 2 MiB by default; for large HTML files, upload raw bytes via POST /api/v1/playgrounds/:slug/html with Content-Type: text/html instead of passing HTML through tool arguments. Returns stable viewUrl (review shell) and previewUrl (isolated subdomain).',
   inputSchema: z.object({
     title: z.string().trim().min(1).max(200),
     html: z.string().min(1),
@@ -166,7 +185,7 @@ const publishPlaygroundTool = defineTool({
     try {
       const result = await publishStaticPlayground(caller.ctx, {
         ...input,
-        createdByKeyId: caller.apiKey.id,
+        createdByKeyId: resolveCreatedByKeyId(caller),
       });
       const orgSlug = await resolveOrgSlugForCaller(caller);
       const urls = urlsFor(orgSlug, result.playground.slug);
@@ -210,7 +229,7 @@ const registerLiveAppTool = defineTool({
     try {
       const pg = await registerLiveApp(caller.ctx, {
         ...input,
-        createdByKeyId: caller.apiKey.id,
+        createdByKeyId: resolveCreatedByKeyId(caller),
       });
       const orgSlug = await resolveOrgSlugForCaller(caller);
       const urls = urlsFor(orgSlug, pg.slug);
@@ -507,11 +526,26 @@ const daedalusTaskStore: McpTaskStore<ApiKeyAuth> = {
 
   async cancelTask(taskId, caller) {
     const found = await getReviewById(caller.ctx, taskId);
-    if (!found) return null;
-    const cancelled = await cancelReviewById(caller.ctx, taskId);
-    if (!cancelled) return null;
+    if (!found) return { state: 'not_found' };
     const orgSlug = await resolveOrgSlugForCaller(caller);
-    return reviewToTaskRecord(cancelled, found.playground.slug, orgSlug);
+    if (found.review.status !== 'pending') {
+      return {
+        state: 'terminal',
+        task: reviewToTaskRecord(found.review, found.playground.slug, orgSlug),
+      };
+    }
+    const cancelled = await cancelReviewById(caller.ctx, taskId);
+    if (!cancelled) return { state: 'not_found' };
+    if (cancelled.status !== 'cancelled') {
+      return {
+        state: 'terminal',
+        task: reviewToTaskRecord(cancelled, found.playground.slug, orgSlug),
+      };
+    }
+    return {
+      state: 'cancelled',
+      task: reviewToTaskRecord(cancelled, found.playground.slug, orgSlug),
+    };
   },
 };
 
@@ -536,6 +570,3 @@ export function createDaedalusMcpServer(): McpServer<ApiKeyAuth> {
     taskStore: daedalusTaskStore,
   });
 }
-
-/** Backwards-compatible export alias for starter CLI wiring. */
-export const createFactoryMcpServer = createDaedalusMcpServer;

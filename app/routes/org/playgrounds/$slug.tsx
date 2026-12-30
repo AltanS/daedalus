@@ -12,20 +12,26 @@
 
 import * as React from 'react';
 import type { Route } from './+types/$slug';
-import { Form, Link, useSearchParams } from 'react-router';
 import {
-  AlertCircle,
+  Form,
+  Link,
+  data,
+  isRouteErrorResponse,
+  useFetcher,
+  useNavigation,
+  useSearchParams,
+} from 'react-router';
+import {
   Archive,
   ArrowLeft,
   Bookmark,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clock,
   Download,
   ExternalLink,
-  Globe,
+  FileCode2,
+  Loader2,
   Maximize2,
   MessageSquare,
   Monitor,
@@ -35,8 +41,10 @@ import {
   Tablet,
   X,
 } from 'lucide-react';
+import { z } from 'zod';
 import { CONFIG } from '#app/config';
 import { buildPlaygroundUrls } from '#app/lib/playground-security.server';
+import { reportError } from '#app/lib/report-error';
 import { getUser } from '#app/middleware/helpers';
 import { getTenant } from '#app/middleware/tenant';
 import {
@@ -53,16 +61,42 @@ import {
   resolvePlaygroundComment,
   setPlaygroundKeepForever,
 } from '#app/models/playgrounds.server';
+import { OrgPermission, type OrgPermissionType } from '#app/types/permissions';
 import type { PlaygroundViewport } from '#drizzle/schema';
-import { RouteErrorBoundary } from '#app/components/route-error-boundary';
+import {
+  CopyLinkButton,
+  LiveHealthBadge,
+  ReviewStatusBadge,
+  formatRelativeTime,
+} from '#app/components/playground-badges';
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '#app/components/ui/alert-dialog';
 import { Badge } from '#app/components/ui/badge';
 import { Button } from '#app/components/ui/button';
-
-export { RouteErrorBoundary as ErrorBoundary };
 
 export const handle = {
   title: 'Playground Viewer',
 };
+
+export function meta({ loaderData }: Route.MetaArgs) {
+  const title = loaderData?.playground?.title;
+  return [{ title: title ? `${title} | Daedalus` : 'Playground | Daedalus' }];
+}
+
+function hasTenantPermission(
+  tenant: ReturnType<typeof getTenant>,
+  permission: OrgPermissionType,
+): boolean {
+  return tenant.isSuperadmin || tenant.permissions.includes(permission);
+}
 
 export async function loader({ request, params, context }: Route.LoaderArgs) {
   const tenant = getTenant(context);
@@ -85,21 +119,24 @@ export async function loader({ request, params, context }: Route.LoaderArgs) {
     await recordLiveHealth(pg.id, healthStatus);
   }
 
-  const url = new URL(request.url);
-  const vParam = url.searchParams.get('v');
-  const selectedVersion =
-    vParam && /^\d+$/.test(vParam) ? Number(vParam) : pg.currentVersion;
-
   const [revisions, reviews, comments] = await Promise.all([
     pg.kind === 'static' ? listRevisions({ orgId: tenant.orgId }, pg.id) : Promise.resolve([]),
     listPlaygroundReviews({ orgId: tenant.orgId }, pg.id),
     listAllPlaygroundComments({ orgId: tenant.orgId }, pg.id),
   ]);
 
+  const url = new URL(request.url);
+  const vParam = url.searchParams.get('v');
+  const parsedVersion = vParam && /^\d+$/.test(vParam) ? Number(vParam) : null;
+  const selectedVersion =
+    pg.kind === 'static' &&
+    parsedVersion !== null &&
+    revisions.some((r) => r.version === parsedVersion)
+      ? parsedVersion
+      : pg.currentVersion;
+
   const currentVersionReview =
     reviews.find((r) => r.version === pg.currentVersion) ?? null;
-  const activeReview =
-    reviews.find((r) => r.version === selectedVersion) ?? currentVersionReview;
 
   const urls = buildPlaygroundUrls({
     appUrl: CONFIG.app.url,
@@ -112,6 +149,11 @@ export async function loader({ request, params, context }: Route.LoaderArgs) {
   return {
     orgSlug,
     selectedVersion,
+    permissions: {
+      canReview: hasTenantPermission(tenant, OrgPermission.PLAYGROUNDS_REVIEW),
+      canWrite: hasTenantPermission(tenant, OrgPermission.PLAYGROUNDS_WRITE),
+      canArchive: hasTenantPermission(tenant, OrgPermission.PLAYGROUNDS_ARCHIVE),
+    },
     playground: {
       id: pg.id,
       slug: pg.slug,
@@ -138,15 +180,17 @@ export async function loader({ request, params, context }: Route.LoaderArgs) {
       purgedAt: r.purgedAt ? r.purgedAt.toISOString() : null,
       createdAt: r.createdAt.toISOString(),
     })),
-    activeReview: activeReview
+    currentVersionReview: currentVersionReview
       ? {
-          id: activeReview.id,
-          version: activeReview.version,
-          prompt: activeReview.prompt,
-          status: activeReview.status,
-          decisionNote: activeReview.decisionNote,
-          decidedAt: activeReview.decidedAt ? activeReview.decidedAt.toISOString() : null,
-          createdAt: activeReview.createdAt.toISOString(),
+          id: currentVersionReview.id,
+          version: currentVersionReview.version,
+          prompt: currentVersionReview.prompt,
+          status: currentVersionReview.status,
+          decisionNote: currentVersionReview.decisionNote,
+          decidedAt: currentVersionReview.decidedAt
+            ? currentVersionReview.decidedAt.toISOString()
+            : null,
+          createdAt: currentVersionReview.createdAt.toISOString(),
         }
       : null,
     comments: comments.map((c) => ({
@@ -173,16 +217,33 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   const tenant = getTenant(context);
   const user = getUser(context);
   const slug = params['slug'];
-  if (!slug) return { ok: false, error: 'Missing slug' };
+  if (!slug) {
+    return data({ ok: false as const, intent: '', error: 'Missing slug' }, { status: 400 });
+  }
 
   const formData = await request.formData();
   const intent = String(formData.get('intent') ?? '');
 
   try {
     if (intent === 'decide-review') {
+      if (!hasTenantPermission(tenant, OrgPermission.PLAYGROUNDS_REVIEW)) {
+        return data(
+          { ok: false as const, intent, error: 'You do not have permission to submit reviews.' },
+          { status: 403 },
+        );
+      }
+      const pg = await getPlaygroundBySlug({ orgId: tenant.orgId }, slug);
+      if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
+      if (pg.archivedAt !== null) {
+        return data(
+          { ok: false as const, intent, error: 'Cannot review an archived playground.' },
+          { status: 409 },
+        );
+      }
+
       const decisionRaw = String(formData.get('decision') ?? '');
       if (decisionRaw !== 'approved' && decisionRaw !== 'changes_requested') {
-        return { ok: false, error: 'Invalid decision' };
+        return data({ ok: false as const, intent, error: 'Invalid decision' }, { status: 400 });
       }
       const reviewId = String(formData.get('reviewId') ?? '') || undefined;
       const note = String(formData.get('note') ?? '');
@@ -196,10 +257,25 @@ export async function action({ request, params, context }: Route.ActionArgs) {
           decidedByUserId: user.id,
         },
       );
-      return { ok: true };
+      return { ok: true as const, intent };
     }
 
     if (intent === 'add-comment') {
+      if (!hasTenantPermission(tenant, OrgPermission.PLAYGROUNDS_REVIEW)) {
+        return data(
+          { ok: false as const, intent, error: 'You do not have permission to post comments.' },
+          { status: 403 },
+        );
+      }
+      const pg = await getPlaygroundBySlug({ orgId: tenant.orgId }, slug);
+      if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
+      if (pg.archivedAt !== null) {
+        return data(
+          { ok: false as const, intent, error: 'Comments are disabled for archived playgrounds.' },
+          { status: 409 },
+        );
+      }
+
       const body = String(formData.get('body') ?? '');
       const versionRaw = String(formData.get('version') ?? '');
       const version = /^\d+$/.test(versionRaw) ? Number(versionRaw) : undefined;
@@ -218,45 +294,102 @@ export async function action({ request, params, context }: Route.ActionArgs) {
           reviewId,
         },
       );
-      return { ok: true };
+      return { ok: true as const, intent };
     }
 
     if (intent === 'toggle-resolve') {
+      if (!hasTenantPermission(tenant, OrgPermission.PLAYGROUNDS_REVIEW)) {
+        return data(
+          { ok: false as const, intent, error: 'You do not have permission to update comments.' },
+          { status: 403 },
+        );
+      }
+      const pg = await getPlaygroundBySlug({ orgId: tenant.orgId }, slug);
+      if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
+      if (pg.archivedAt !== null) {
+        return data(
+          { ok: false as const, intent, error: 'Archived playgrounds cannot be modified.' },
+          { status: 409 },
+        );
+      }
+
       const commentId = String(formData.get('commentId') ?? '');
       const resolved = formData.get('resolved') === 'true';
       if (commentId) {
         await resolvePlaygroundComment({ orgId: tenant.orgId }, slug, commentId, resolved);
       }
-      return { ok: true };
+      return { ok: true as const, intent };
     }
 
     if (intent === 'toggle-keep') {
+      if (!hasTenantPermission(tenant, OrgPermission.PLAYGROUNDS_WRITE)) {
+        return data(
+          {
+            ok: false as const,
+            intent,
+            error: 'You do not have permission to update playgrounds.',
+          },
+          { status: 403 },
+        );
+      }
+      const pg = await getPlaygroundBySlug({ orgId: tenant.orgId }, slug);
+      if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
+      if (pg.archivedAt !== null) {
+        return data(
+          { ok: false as const, intent, error: 'Archived playgrounds cannot be kept.' },
+          { status: 409 },
+        );
+      }
+
       const keepForever = formData.get('keepForever') === 'true';
       await setPlaygroundKeepForever({ orgId: tenant.orgId }, slug, keepForever);
-      return { ok: true };
+      return { ok: true as const, intent };
     }
 
     if (intent === 'archive') {
+      if (!hasTenantPermission(tenant, OrgPermission.PLAYGROUNDS_ARCHIVE)) {
+        return data(
+          {
+            ok: false as const,
+            intent,
+            error: 'You do not have permission to archive playgrounds.',
+          },
+          { status: 403 },
+        );
+      }
       await archivePlayground({ orgId: tenant.orgId }, slug);
-      return { ok: true };
+      return { ok: true as const, intent };
     }
 
     if (intent === 'probe-health') {
+      if (!hasTenantPermission(tenant, OrgPermission.PLAYGROUNDS_WRITE)) {
+        return data(
+          { ok: false as const, intent, error: 'You do not have permission to check live health.' },
+          { status: 403 },
+        );
+      }
       const pg = await getPlaygroundBySlug({ orgId: tenant.orgId }, slug);
-      if (pg?.kind === 'live' && pg.targetUrl) {
+      if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
+      if (pg.archivedAt !== null) {
+        return data(
+          { ok: false as const, intent, error: 'Archived playgrounds are no longer proxied.' },
+          { status: 409 },
+        );
+      }
+      if (pg.kind === 'live' && pg.targetUrl) {
         const status = await probeLiveTargetUrl(pg.targetUrl);
         await recordLiveHealth(pg.id, status);
       }
-      return { ok: true };
+      return { ok: true as const, intent };
     }
   } catch (cause) {
     if (cause instanceof PlaygroundError) {
-      return { ok: false, error: cause.message };
+      return data({ ok: false as const, intent, error: cause.message }, { status: cause.status });
     }
     throw cause;
   }
 
-  return { ok: false, error: 'Unknown action' };
+  return data({ ok: false as const, intent, error: 'Unknown action' }, { status: 400 });
 }
 
 const VIEWPORT_WIDTHS = {
@@ -266,25 +399,164 @@ const VIEWPORT_WIDTHS = {
   mobile: '390px',
 } satisfies Record<PlaygroundViewport, string>;
 
+interface CommentCardProps {
+  comment: {
+    id: string;
+    version: number;
+    authorType: string;
+    authorName: string;
+    body: string;
+    viewport: string | null;
+    resolved: boolean;
+    createdAt: string;
+  };
+  canToggleResolve: boolean;
+}
+
+function CommentCard({ comment, canToggleResolve }: CommentCardProps) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const isToggling = fetcher.state !== 'idle';
+
+  return (
+    <div
+      className={`rounded-lg border p-3 text-xs ${
+        comment.resolved
+          ? 'border-zinc-200 bg-zinc-50/70 opacity-70 dark:border-zinc-800 dark:bg-zinc-950/60'
+          : 'border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950'
+      }`}
+    >
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+            {comment.authorName}
+          </span>
+          <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+            {comment.authorType}
+          </Badge>
+          <span className="text-[10px] text-zinc-500 dark:text-zinc-400">v{comment.version}</span>
+          {comment.viewport && (
+            <span className="rounded bg-zinc-100 px-1 text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+              {comment.viewport}
+            </span>
+          )}
+          <span
+            className="text-[10px] text-zinc-500 dark:text-zinc-400"
+            title={new Date(comment.createdAt).toLocaleString()}
+          >
+            {formatRelativeTime(comment.createdAt)}
+          </span>
+        </div>
+        {canToggleResolve && (
+          <fetcher.Form method="post">
+            <input type="hidden" name="intent" value="toggle-resolve" />
+            <input type="hidden" name="commentId" value={comment.id} />
+            <input type="hidden" name="resolved" value={String(!comment.resolved)} />
+            <button
+              type="submit"
+              disabled={isToggling}
+              className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-900 disabled:opacity-50 dark:text-zinc-400 dark:hover:text-zinc-100"
+            >
+              {isToggling && <Loader2 className="h-3 w-3 animate-spin" />}
+              {comment.resolved ? 'Reopen' : 'Resolve'}
+            </button>
+          </fetcher.Form>
+        )}
+      </div>
+      <p className="whitespace-pre-wrap text-zinc-700 dark:text-zinc-300">{comment.body}</p>
+      {fetcher.data && !fetcher.data.ok && fetcher.data.error && (
+        <p className="mt-1.5 text-[11px] text-rose-600 dark:text-rose-400">{fetcher.data.error}</p>
+      )}
+    </div>
+  );
+}
+
 export default function PlaygroundViewer({ loaderData, actionData }: Route.ComponentProps) {
-  const { orgSlug, selectedVersion, playground, urls, revisions, activeReview, comments } =
-    loaderData;
+  const {
+    orgSlug,
+    selectedVersion,
+    permissions,
+    playground,
+    urls,
+    revisions,
+    currentVersionReview,
+    comments,
+  } = loaderData;
   const [, setSearchParams] = useSearchParams();
+  const navigation = useNavigation();
+  const keepFetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const probeFetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const archiveFetcher = useFetcher<{ ok?: boolean; error?: string }>();
 
   const [viewport, setViewport] = React.useState<PlaygroundViewport>('full');
   const [barCollapsed, setBarCollapsed] = React.useState(false);
-  const [feedbackOpen, setFeedbackOpen] = React.useState(
-    activeReview?.status === 'pending' || comments.some((c) => !c.resolved),
-  );
+  const [feedbackOpen, setFeedbackOpen] = React.useState(false);
+  const [archiveDialogOpen, setArchiveDialogOpen] = React.useState(false);
   const [commentDraft, setCommentDraft] = React.useState('');
   const [decisionNote, setDecisionNote] = React.useState('');
 
   const openCount = comments.filter((c) => !c.resolved).length;
+  const isArchived = playground.archivedAt !== null;
   const isViewingLatest = selectedVersion === playground.currentVersion;
-  const canDecide = isViewingLatest && playground.archivedAt === null;
+  const canDecide = isViewingLatest && !isArchived && permissions.canReview;
+  const selectedRevision = revisions.find((r) => r.version === selectedVersion) ?? null;
+  const isSelectedRevisionPurged =
+    playground.kind === 'static' &&
+    selectedRevision !== null &&
+    selectedRevision.purgedAt !== null;
+
+  const didInitFeedbackRef = React.useRef(false);
+  React.useEffect(() => {
+    if (didInitFeedbackRef.current) return;
+    didInitFeedbackRef.current = true;
+    if (
+      window.innerWidth >= 768 &&
+      (currentVersionReview?.status === 'pending' || openCount > 0)
+    ) {
+      // oxlint-disable-next-line react/set-state-in-effect -- open feedback panel by default on desktop viewports only after reading client width
+      setFeedbackOpen(true);
+    }
+  }, [currentVersionReview?.status, openCount]);
+
+  // Clear form drafts ONLY after the server confirms success (prevents data loss on failure).
+  React.useEffect(() => {
+    if (!actionData?.ok) return;
+    if (actionData.intent === 'decide-review') {
+      // oxlint-disable-next-line react/set-state-in-effect -- clear decision note after confirmed review decision
+      setDecisionNote('');
+    } else if (actionData.intent === 'add-comment') {
+      // oxlint-disable-next-line react/set-state-in-effect -- clear comment draft after confirmed submission
+      setCommentDraft('');
+    }
+  }, [actionData]);
+
+  // Close archive confirmation dialog when archive fetcher finishes successfully.
+  const prevArchiveStateRef = React.useRef(archiveFetcher.state);
+  React.useEffect(() => {
+    const wasBusy = prevArchiveStateRef.current !== 'idle';
+    prevArchiveStateRef.current = archiveFetcher.state;
+    if (wasBusy && archiveFetcher.state === 'idle' && archiveFetcher.data?.ok) {
+      // oxlint-disable-next-line react/set-state-in-effect -- close archive dialog after server confirms archive
+      setArchiveDialogOpen(false);
+    }
+  }, [archiveFetcher.state, archiveFetcher.data]);
+
+  const submittingIntent =
+    navigation.state !== 'idle' ? String(navigation.formData?.get('intent') ?? '') : '';
+  const submittingDecision =
+    submittingIntent === 'decide-review' ? String(navigation.formData?.get('decision') ?? '') : '';
+  const isDeciding = submittingIntent === 'decide-review';
+  const isAddingComment = submittingIntent === 'add-comment';
+  const isKeeping = keepFetcher.state !== 'idle';
+  const isProbing = probeFetcher.state !== 'idle';
+  const isArchiving = archiveFetcher.state !== 'idle';
+
+  const bannerError =
+    (actionData && !actionData.ok ? actionData.error : null) ??
+    (keepFetcher.data && !keepFetcher.data.ok ? keepFetcher.data.error : null) ??
+    (probeFetcher.data && !probeFetcher.data.ok ? probeFetcher.data.error : null);
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-zinc-100 dark:bg-zinc-950">
+    <div className="flex h-dvh flex-col overflow-hidden bg-zinc-100 dark:bg-zinc-950">
       {/* Collapsible Top Chrome */}
       {barCollapsed ? (
         <div className="flex items-center justify-between border-b border-zinc-200 bg-white px-3 py-1 dark:border-zinc-800 dark:bg-zinc-900">
@@ -307,61 +579,50 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
               to={`/org/${orgSlug}/playgrounds`}
               className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800"
               title="Back to Playgrounds"
+              aria-label="Back to Playgrounds"
             >
               <ArrowLeft className="h-4 w-4" />
             </Link>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <h1 className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                   {playground.title}
                 </h1>
-                {playground.kind === 'live' && (
-                  <Badge
-                    variant="outline"
-                    className={`shrink-0 gap-1 text-[11px] ${
-                      playground.healthStatus === 'online'
-                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                        : 'border-zinc-300 text-zinc-600 dark:border-zinc-700 dark:text-zinc-400'
-                    }`}
-                  >
-                    <Globe className="h-3 w-3" />
-                    {playground.healthStatus}
+                {isArchived && (
+                  <Badge variant="destructive" className="shrink-0 text-[11px]">
+                    Archived
                   </Badge>
                 )}
-                {activeReview && activeReview.version === playground.currentVersion && (
-                  <Badge
-                    variant="outline"
-                    className={`shrink-0 text-[11px] ${
-                      activeReview.status === 'pending'
-                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                        : activeReview.status === 'approved'
-                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                          : activeReview.status === 'changes_requested'
-                            ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                            : ''
-                    }`}
-                  >
-                    {activeReview.status === 'pending'
-                      ? 'Waiting review'
-                      : activeReview.status === 'approved'
-                        ? 'Approved'
-                        : activeReview.status === 'changes_requested'
-                          ? 'Changes requested'
-                          : activeReview.status}
-                  </Badge>
+                {playground.kind === 'live' && (
+                  <LiveHealthBadge
+                    status={playground.healthStatus}
+                    className="shrink-0 text-[11px]"
+                  />
+                )}
+                {currentVersionReview && (
+                  <ReviewStatusBadge
+                    status={currentVersionReview.status}
+                    showCancelled
+                    className="shrink-0 text-[11px]"
+                  />
                 )}
               </div>
               <p className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                 {playground.slug}
                 {playground.project ? ` · ${playground.project}` : ''}
                 {playground.sourceMachine ? ` · ${playground.sourceMachine}` : ''}
+                {!playground.keepForever && !isArchived && (
+                  <span title={`Expires ${new Date(playground.expiresAt).toLocaleString()}`}>
+                    {` · expires ${formatRelativeTime(playground.expiresAt)}`}
+                  </span>
+                )}
               </p>
             </div>
           </div>
 
           {/* Center: Viewport + Version */}
           <div className="flex items-center gap-2">
-            <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-50 p-0.5 dark:border-zinc-800 dark:bg-zinc-950">
+            <div className="hidden sm:inline-flex rounded-lg border border-zinc-200 bg-zinc-50 p-0.5 dark:border-zinc-800 dark:bg-zinc-950">
               {(
                 [
                   { id: 'full', icon: Maximize2, label: 'Full' },
@@ -375,6 +636,8 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
                   type="button"
                   onClick={() => setViewport(id)}
                   title={label}
+                  aria-label={`Viewport ${label}`}
+                  aria-pressed={viewport === id}
                   className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors ${
                     viewport === id
                       ? 'bg-white text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-zinc-100'
@@ -398,6 +661,7 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
                   <option key={r.version} value={String(r.version)}>
                     v{r.version}
                     {r.version === playground.currentVersion ? ' (latest)' : ''}
+                    {r.purgedAt ? ' (purged)' : ''}
                   </option>
                 ))}
               </select>
@@ -422,63 +686,109 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
               )}
             </Button>
 
-            <a
-              href={urls.previewUrl}
-              target="_blank"
-              rel="noreferrer"
-              title="Open preview subdomain directly"
+            <CopyLinkButton
+              url={urls.viewUrl}
+              label="Copy playground link"
               className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            />
 
-            {playground.kind === 'static' && (
+            {!isArchived && (
+              <a
+                href={urls.previewUrl}
+                target="_blank"
+                rel="noreferrer"
+                title="Open preview subdomain directly"
+                aria-label="Open preview subdomain directly"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            )}
+
+            {playground.kind === 'static' && selectedRevision && !isSelectedRevisionPurged && (
               <a
                 href={urls.downloadUrl}
                 title="Download standalone .html file"
+                aria-label="Download standalone HTML file"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800"
               >
                 <Download className="h-3.5 w-3.5" />
               </a>
             )}
 
-            <Form method="post">
-              <input type="hidden" name="intent" value="toggle-keep" />
-              <input type="hidden" name="keepForever" value={String(!playground.keepForever)} />
-              <button
-                type="submit"
-                title={playground.keepForever ? 'Remove from Kept' : 'Keep forever'}
-                className={`inline-flex h-8 w-8 items-center justify-center rounded-md border ${
-                  playground.keepForever
-                    ? 'border-blue-300 bg-blue-50 text-blue-600 dark:border-blue-800 dark:bg-blue-950 dark:text-blue-400'
-                    : 'border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800'
-                }`}
-              >
-                <Bookmark
-                  className="h-3.5 w-3.5"
-                  fill={playground.keepForever ? 'currentColor' : 'none'}
-                />
-              </button>
-            </Form>
-
-            {playground.archivedAt === null && (
-              <Form method="post">
-                <input type="hidden" name="intent" value="archive" />
+            {!isArchived && permissions.canWrite && (
+              <keepFetcher.Form method="post">
+                <input type="hidden" name="intent" value="toggle-keep" />
+                <input type="hidden" name="keepForever" value={String(!playground.keepForever)} />
                 <button
                   type="submit"
-                  title="Archive playground"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 text-zinc-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-rose-950"
+                  disabled={isKeeping}
+                  title={playground.keepForever ? 'Remove from Kept' : 'Keep forever'}
+                  aria-label={playground.keepForever ? 'Remove from Kept' : 'Keep forever'}
+                  className={`inline-flex h-8 w-8 items-center justify-center rounded-md border disabled:opacity-50 ${
+                    playground.keepForever
+                      ? 'border-blue-300 bg-blue-50 text-blue-600 dark:border-blue-800 dark:bg-blue-950 dark:text-blue-400'
+                      : 'border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                  }`}
                 >
-                  <Archive className="h-3.5 w-3.5" />
+                  {isKeeping ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Bookmark
+                      className="h-3.5 w-3.5"
+                      fill={playground.keepForever ? 'currentColor' : 'none'}
+                    />
+                  )}
                 </button>
-              </Form>
+              </keepFetcher.Form>
+            )}
+
+            {!isArchived && permissions.canArchive && (
+              <AlertDialog open={archiveDialogOpen} onOpenChange={setArchiveDialogOpen}>
+                <AlertDialogTrigger asChild>
+                  <button
+                    type="button"
+                    title="Archive playground"
+                    aria-label="Archive playground"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 text-zinc-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-rose-950"
+                  >
+                    <Archive className="h-3.5 w-3.5" />
+                  </button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Archive playground?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      Archiving permanently retires the slug{' '}
+                      <code className="font-mono text-foreground">{playground.slug}</code> so it
+                      can never be reused. Pending reviews are cancelled and live previews stop.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  {archiveFetcher.data && !archiveFetcher.data.ok && archiveFetcher.data.error && (
+                    <div className="rounded-md bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-300">
+                      {archiveFetcher.data.error}
+                    </div>
+                  )}
+                  <AlertDialogFooter>
+                    <AlertDialogCancel disabled={isArchiving}>Cancel</AlertDialogCancel>
+                    <archiveFetcher.Form method="post">
+                      <input type="hidden" name="intent" value="archive" />
+                      <Button type="submit" variant="destructive" disabled={isArchiving}>
+                        {isArchiving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+                        Archive permanently
+                      </Button>
+                    </archiveFetcher.Form>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
             )}
 
             <button
               type="button"
               onClick={() => setBarCollapsed(true)}
               title="Collapse toolbar"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              aria-label="Collapse toolbar"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
             >
               <ChevronUp className="h-4 w-4" />
             </button>
@@ -486,8 +796,8 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
         </header>
       )}
 
-      {/* Main Split: Preview Iframe + Feedback Rail */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Main Split: Preview Iframe + Responsive Feedback Drawer/Rail */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div className="flex min-w-0 flex-1 items-stretch justify-center overflow-auto p-0 sm:p-3">
           <div
             style={{ width: VIEWPORT_WIDTHS[viewport], maxWidth: '100%' }}
@@ -495,24 +805,37 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
               viewport === 'full' ? '' : 'rounded-xl border border-zinc-300 dark:border-zinc-700'
             }`}
           >
-            {/*
-              Sandbox isolates the iframe in an opaque origin and intentionally
-              omits `allow-top-navigation` so previews cannot redirect the hub
-              tab (S6). Users who need full same-origin storage on a live app
-              can open the isolated preview subdomain directly via Open Direct.
-            */}
-            <iframe
-              key={urls.previewUrl}
-              src={urls.previewUrl}
-              title={playground.title}
-              sandbox="allow-scripts allow-forms allow-popups allow-downloads"
-              className="h-full w-full border-0"
-            />
+            {isSelectedRevisionPurged ? (
+              <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+                <FileCode2 className="h-10 w-10 text-zinc-400" />
+                <h2 className="mt-3 text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                  Revision v{selectedVersion} was purged
+                </h2>
+                <p className="mt-1 max-w-sm text-sm text-zinc-600 dark:text-zinc-400">
+                  Stored HTML for this archived revision was removed after retention expiry. Review
+                  history and comments remain available in the feedback panel.
+                </p>
+              </div>
+            ) : (
+              /*
+                Sandbox isolates the iframe in an opaque origin and intentionally
+                omits `allow-top-navigation` so previews cannot redirect the hub
+                tab (S6). Users who need full same-origin storage on a live app
+                can open the isolated preview subdomain directly via Open Direct.
+              */
+              <iframe
+                key={urls.previewUrl}
+                src={urls.previewUrl}
+                title={playground.title}
+                sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+                className="h-full w-full border-0"
+              />
+            )}
           </div>
         </div>
 
         {feedbackOpen && (
-          <aside className="flex w-full max-w-sm shrink-0 flex-col border-l border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
+          <aside className="fixed inset-0 z-40 flex flex-col bg-white dark:bg-zinc-900 md:static md:z-auto md:w-96 md:max-w-sm md:shrink-0 md:border-l md:border-zinc-200 dark:md:border-zinc-800">
             <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
               <div>
                 <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
@@ -526,16 +849,30 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
               <button
                 type="button"
                 onClick={() => setFeedbackOpen(false)}
-                className="rounded-md p-1 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                aria-label="Close feedback panel"
+                className="rounded-md p-1 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
             <div className="flex-1 space-y-4 overflow-y-auto p-4">
-              {actionData && !actionData.ok && actionData.error && (
+              {bannerError && (
                 <div className="rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-300">
-                  {actionData.error}
+                  {bannerError}
+                </div>
+              )}
+
+              {/* Retention / Archive Status */}
+              {!playground.keepForever && !isArchived && (
+                <div className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400">
+                  <span>Auto-archives</span>
+                  <span
+                    className="font-medium text-zinc-900 dark:text-zinc-100"
+                    title={new Date(playground.expiresAt).toLocaleString()}
+                  >
+                    {formatRelativeTime(playground.expiresAt)}
+                  </span>
                 </div>
               )}
 
@@ -546,72 +883,67 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
                     <span className="font-medium text-zinc-900 dark:text-zinc-100">
                       Live Target
                     </span>
-                    <Form method="post">
-                      <input type="hidden" name="intent" value="probe-health" />
-                      <button
-                        type="submit"
-                        className="inline-flex items-center gap-1 text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
-                      >
-                        <RefreshCw className="h-3 w-3" />
-                        Check
-                      </button>
-                    </Form>
+                    {!isArchived && permissions.canWrite && (
+                      <probeFetcher.Form method="post">
+                        <input type="hidden" name="intent" value="probe-health" />
+                        <button
+                          type="submit"
+                          disabled={isProbing}
+                          className="inline-flex items-center gap-1 text-zinc-600 hover:text-zinc-900 disabled:opacity-50 dark:text-zinc-400 dark:hover:text-zinc-100"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
+                          {isProbing ? 'Checking...' : 'Check'}
+                        </button>
+                      </probeFetcher.Form>
+                    )}
                   </div>
                   <p className="break-all font-mono text-[11px] text-zinc-600 dark:text-zinc-400">
                     {playground.targetUrl}
                   </p>
                   {playground.stopHint && (
-                    <p className="break-all font-mono text-[11px] text-zinc-500">
+                    <p className="break-all font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                       Stop: {playground.stopHint}
                     </p>
                   )}
                 </div>
               )}
 
-              {/* Review Decision Card */}
+              {/* Review Decision Card (strictly bound to currentVersionReview) */}
               <div className="space-y-3 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
                     Review (v{playground.currentVersion})
                   </span>
-                  {activeReview && activeReview.version === playground.currentVersion && (
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                      {activeReview.status === 'pending' && <Clock className="h-3 w-3 text-amber-500" />}
-                      {activeReview.status === 'approved' && (
-                        <CheckCircle2 className="h-3 w-3 text-emerald-500" />
-                      )}
-                      {activeReview.status === 'changes_requested' && (
-                        <AlertCircle className="h-3 w-3 text-rose-500" />
-                      )}
-                      {activeReview.status}
-                    </span>
+                  {currentVersionReview && (
+                    <ReviewStatusBadge
+                      status={currentVersionReview.status}
+                      showCancelled
+                      className="text-[11px]"
+                    />
                   )}
                 </div>
 
-                {activeReview?.prompt && (
+                {currentVersionReview?.prompt && (
                   <p className="whitespace-pre-wrap rounded-md bg-zinc-50 p-2 text-xs text-zinc-700 dark:bg-zinc-950 dark:text-zinc-300">
-                    {activeReview.prompt}
+                    {currentVersionReview.prompt}
                   </p>
                 )}
 
-                {activeReview?.decisionNote && (
+                {currentVersionReview?.decisionNote && (
                   <p className="whitespace-pre-wrap text-xs text-zinc-600 dark:text-zinc-400">
-                    Decision note: {activeReview.decisionNote}
+                    Decision note: {currentVersionReview.decisionNote}
                   </p>
                 )}
 
                 {canDecide ? (
-                  <Form
-                    method="post"
-                    onSubmit={() => setDecisionNote('')}
-                    className="space-y-2"
-                  >
+                  <Form method="post" className="space-y-2">
                     <input type="hidden" name="intent" value="decide-review" />
-                    {activeReview && activeReview.status === 'pending' && (
-                      <input type="hidden" name="reviewId" value={activeReview.id} />
+                    {currentVersionReview && currentVersionReview.status === 'pending' && (
+                      <input type="hidden" name="reviewId" value={currentVersionReview.id} />
                     )}
                     <textarea
                       name="note"
+                      aria-label="Review decision note"
                       value={decisionNote}
                       onChange={(e) => setDecisionNote(e.target.value)}
                       rows={2}
@@ -624,9 +956,14 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
                         name="decision"
                         value="approved"
                         size="sm"
+                        disabled={isDeciding}
                         className="bg-emerald-600 text-white hover:bg-emerald-700"
                       >
-                        <Check className="mr-1 h-3.5 w-3.5" />
+                        {isDeciding && submittingDecision === 'approved' ? (
+                          <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Check className="mr-1 h-3.5 w-3.5" />
+                        )}
                         Approve
                       </Button>
                       <Button
@@ -635,68 +972,42 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
                         value="changes_requested"
                         size="sm"
                         variant="destructive"
+                        disabled={isDeciding}
                       >
+                        {isDeciding && submittingDecision === 'changes_requested' && (
+                          <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                        )}
                         Request Changes
                       </Button>
                     </div>
                   </Form>
                 ) : (
-                  <p className="text-xs text-zinc-500">
-                    Switch to the latest version (v{playground.currentVersion}) to submit a review.
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    {isArchived
+                      ? 'This playground is archived. Reviews are closed.'
+                      : !permissions.canReview
+                        ? 'You do not have permission to submit a review.'
+                        : `Switch to the latest version (v${playground.currentVersion}) to submit a review.`}
                   </p>
                 )}
               </div>
 
               {/* Comments Thread */}
               <div className="space-y-2">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
                   Comments ({comments.length})
                 </h3>
 
                 {comments.length === 0 ? (
-                  <p className="text-xs text-zinc-500">No comments yet.</p>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">No comments yet.</p>
                 ) : (
                   <div className="space-y-2">
                     {comments.map((comment) => (
-                      <div
+                      <CommentCard
                         key={comment.id}
-                        className={`rounded-lg border p-3 text-xs ${
-                          comment.resolved
-                            ? 'border-zinc-200 bg-zinc-50/70 opacity-70 dark:border-zinc-800 dark:bg-zinc-950/60'
-                            : 'border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950'
-                        }`}
-                      >
-                        <div className="mb-1.5 flex items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                              {comment.authorName}
-                            </span>
-                            <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-                              {comment.authorType}
-                            </Badge>
-                            <span className="text-[10px] text-zinc-500">v{comment.version}</span>
-                            {comment.viewport && (
-                              <span className="rounded bg-zinc-100 px-1 text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-                                {comment.viewport}
-                              </span>
-                            )}
-                          </div>
-                          <Form method="post">
-                            <input type="hidden" name="intent" value="toggle-resolve" />
-                            <input type="hidden" name="commentId" value={comment.id} />
-                            <input type="hidden" name="resolved" value={String(!comment.resolved)} />
-                            <button
-                              type="submit"
-                              className="text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-                            >
-                              {comment.resolved ? 'Reopen' : 'Resolve'}
-                            </button>
-                          </Form>
-                        </div>
-                        <p className="whitespace-pre-wrap text-zinc-700 dark:text-zinc-300">
-                          {comment.body}
-                        </p>
-                      </div>
+                        comment={comment}
+                        canToggleResolve={!isArchived && permissions.canReview}
+                      />
                     ))}
                   </div>
                 )}
@@ -704,32 +1015,100 @@ export default function PlaygroundViewer({ loaderData, actionData }: Route.Compo
             </div>
 
             {/* Add Comment Composer */}
-            <Form
-              method="post"
-              onSubmit={() => setCommentDraft('')}
-              className="border-t border-zinc-200 p-3 dark:border-zinc-800"
-            >
-              <input type="hidden" name="intent" value="add-comment" />
-              <input type="hidden" name="version" value={String(selectedVersion)} />
-              <input type="hidden" name="viewport" value={viewport} />
-              {activeReview && <input type="hidden" name="reviewId" value={activeReview.id} />}
-              <div className="flex gap-2">
-                <textarea
-                  name="body"
-                  required
-                  value={commentDraft}
-                  onChange={(e) => setCommentDraft(e.target.value)}
-                  rows={2}
-                  placeholder={`Comment on v${selectedVersion} (${viewport})...`}
-                  className="flex-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                />
-                <Button type="submit" size="sm" className="self-end">
-                  <Send className="h-3.5 w-3.5" />
-                </Button>
+            {!isArchived && permissions.canReview ? (
+              <Form
+                method="post"
+                className="border-t border-zinc-200 p-3 dark:border-zinc-800"
+              >
+                <input type="hidden" name="intent" value="add-comment" />
+                <input type="hidden" name="version" value={String(selectedVersion)} />
+                <input type="hidden" name="viewport" value={viewport} />
+                {currentVersionReview && selectedVersion === currentVersionReview.version && (
+                  <input type="hidden" name="reviewId" value={currentVersionReview.id} />
+                )}
+                <div className="flex gap-2">
+                  <textarea
+                    name="body"
+                    aria-label="Add a comment"
+                    required
+                    value={commentDraft}
+                    onChange={(e) => setCommentDraft(e.target.value)}
+                    rows={2}
+                    placeholder={`Comment on v${selectedVersion} (${viewport})...`}
+                    className="flex-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={isAddingComment}
+                    aria-label="Send comment"
+                    className="self-end"
+                  >
+                    {isAddingComment ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Send className="h-3.5 w-3.5" />
+                    )}
+                  </Button>
+                </div>
+              </Form>
+            ) : (
+              <div className="border-t border-zinc-200 px-4 py-3 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+                {isArchived
+                  ? 'Comments are disabled for archived playgrounds.'
+                  : 'You do not have permission to post comments.'}
               </div>
-            </Form>
+            )}
           </aside>
         )}
+      </div>
+    </div>
+  );
+}
+
+const errorDataMessageSchema = z.union([
+  z.string().min(1),
+  z.object({ message: z.string().min(1) }).transform((d) => d.message),
+]);
+
+export function ErrorBoundary({ error, params }: Route.ErrorBoundaryProps) {
+  const orgSlug = params['orgSlug'];
+  const backHref = orgSlug ? `/org/${orgSlug}/playgrounds` : '/dashboard';
+
+  let heading = 'Something went wrong';
+  let detail = 'An unexpected error occurred while loading this playground.';
+
+  if (isRouteErrorResponse(error)) {
+    heading = error.status === 404 ? 'Playground Not Found' : `${error.status} ${error.statusText}`;
+    const parsed = errorDataMessageSchema.safeParse(error.data);
+    detail = parsed.success
+      ? parsed.data
+      : error.status === 404
+        ? 'This playground does not exist or belongs to another organization.'
+        : 'Unable to load this playground.';
+  } else {
+    reportError(error, { boundary: 'playground-viewer', slug: params['slug'] ?? null });
+  }
+
+  return (
+    <div className="flex min-h-dvh items-center justify-center bg-zinc-50 px-4 dark:bg-zinc-950">
+      <div className="w-full max-w-md rounded-xl border border-zinc-200 bg-white p-6 text-center shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+        <h1 className="text-xl font-bold text-zinc-900 dark:text-zinc-100">{heading}</h1>
+        <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400">{detail}</p>
+        {import.meta.env.DEV && error instanceof Error && (
+          <pre className="mt-4 overflow-auto rounded bg-zinc-100 p-3 text-left text-xs dark:bg-zinc-800">
+            {error.message}
+          </pre>
+        )}
+        <div className="mt-6">
+          <Link
+            to={backHref}
+            className="inline-flex items-center gap-2 rounded-md bg-zinc-900 px-4 py-2 text-sm font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Back to Playgrounds
+          </Link>
+        </div>
       </div>
     </div>
   );

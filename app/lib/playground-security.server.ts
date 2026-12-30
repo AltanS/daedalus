@@ -6,6 +6,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
+import { CONFIG } from '#app/config';
 
 const SLUG_REGEX = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
@@ -78,7 +79,11 @@ export function parseHostHeader(rawHost: string | undefined): string | null {
     if (closeIdx === -1) return null;
     const ipPart = trimmed.slice(1, closeIdx).toLowerCase();
     const rest = trimmed.slice(closeIdx + 1);
-    if (rest.length > 0 && !/^:\d{1,5}$/.test(rest)) return null;
+    if (rest.length > 0) {
+      if (!/^:\d{1,5}$/.test(rest)) return null;
+      const portNum = Number(rest.slice(1));
+      if (portNum < 1 || portNum > 65535) return null;
+    }
     return isIP(ipPart) === 6 ? `[${ipPart}]` : null;
   }
 
@@ -196,6 +201,17 @@ function expandIpv6Groups(raw: string): readonly number[] | null {
   return [...left, ...Array.from({ length: missing }, () => 0), ...right];
 }
 
+function normalizeIpForCompare(raw: string): string {
+  const clean = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (isIP(clean) === 6) {
+    const groups = expandIpv6Groups(clean);
+    if (groups) {
+      return groups.map((g) => g.toString(16).padStart(4, '0')).join(':');
+    }
+  }
+  return clean;
+}
+
 export interface TargetUrlValidationOptions {
   readonly allowLoopback: boolean;
   readonly hubPort?: number;
@@ -209,19 +225,20 @@ export type TargetUrlValidationResult =
 /**
  * Validate a live-app proxy target URL.
  *
- * Only accepts IP-literal `http://` or `https://` targets in Tailscale ranges
- * (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), plus loopback (`127.0.0.1` / `::1`)
- * when `allowLoopback` is enabled (dev/test). Rejects DNS names to prevent
- * check-then-dial DNS rebinding SSRF, rejects IPv4-mapped IPv6, rejects cloud
- * metadata, and blocks self-proxying to the hub port.
+ * Only accepts IP-literal `http://` or `https://` origin targets in Tailscale
+ * ranges (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), plus loopback (`127.0.0.1`
+ * / `::1`) when `allowLoopback` is enabled (dev/test). Rejects DNS names to
+ * prevent check-then-dial DNS rebinding SSRF, rejects IPv4-mapped IPv6, rejects
+ * cloud metadata, rejects paths/queries/fragments, and blocks self-proxying.
  */
 export function validateLiveTargetUrl(
   rawUrl: string,
   options: TargetUrlValidationOptions,
 ): TargetUrlValidationResult {
+  const trimmed = rawUrl.trim();
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl.trim());
+    parsed = new URL(trimmed);
   } catch {
     return { ok: false, reason: 'Invalid URL syntax.' };
   }
@@ -234,7 +251,18 @@ export function validateLiveTargetUrl(
     return { ok: false, reason: 'Target URL must not contain embedded credentials.' };
   }
 
-  if (parsed.hash !== '') {
+  if (parsed.pathname !== '' && parsed.pathname !== '/') {
+    return {
+      ok: false,
+      reason: 'Target URL must be an origin without a path (e.g. http://100.64.x.x:5173).',
+    };
+  }
+
+  if (parsed.search !== '' || trimmed.includes('?')) {
+    return { ok: false, reason: 'Target URL must not contain a query string.' };
+  }
+
+  if (parsed.hash !== '' || trimmed.includes('#')) {
     return { ok: false, reason: 'Target URL must not contain a URL fragment.' };
   }
 
@@ -254,7 +282,10 @@ export function validateLiveTargetUrl(
   const effectivePort =
     parsed.port !== '' ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
 
-  if (options.blockedHosts?.some((b) => b.toLowerCase() === unbracketed.toLowerCase())) {
+  const normalizedTargetIp = normalizeIpForCompare(unbracketed);
+  if (
+    options.blockedHosts?.some((blocked) => normalizeIpForCompare(blocked) === normalizedTargetIp)
+  ) {
     if (options.hubPort === undefined || effectivePort === options.hubPort) {
       return { ok: false, reason: 'Target URL cannot point to the Daedalus hub itself.' };
     }
@@ -376,4 +407,130 @@ export function buildPlaygroundUrls(opts: {
     previewUrl: `${previewOrigin}/${versionQuery}`,
     downloadUrl: `${origin}/org/${opts.orgSlug}/playgrounds/${opts.slug}/download${versionQuery}`,
   };
+}
+
+export function validateConfiguredLiveTargetUrl(rawUrl: string): TargetUrlValidationResult {
+  return validateLiveTargetUrl(rawUrl, {
+    allowLoopback: CONFIG.daedalus.allowLoopbackProxyTargets,
+    hubPort: CONFIG.server.port,
+    blockedHosts: CONFIG.daedalus.blockedProxyHosts,
+  });
+}
+
+export function buildConfiguredPlaygroundUrls(
+  orgSlug: string,
+  slug: string,
+  version?: number,
+): PlaygroundUrls {
+  return buildPlaygroundUrls({
+    appUrl: CONFIG.app.url,
+    previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
+    orgSlug,
+    slug,
+    version,
+  });
+}
+
+// =============================================================================
+// Hub Same-Origin CSRF Guard (Blocks Cross-Origin / Same-Site Preview Forms)
+// =============================================================================
+
+const HUB_STATE_CHANGING_METHODS: ReadonlySet<string> = new Set([
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+]);
+
+const HUB_LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+export interface HubCsrfCheckInput {
+  readonly method: string;
+  readonly path: string;
+  readonly secFetchSite: string | undefined;
+  readonly origin: string | undefined;
+  readonly referer: string | undefined;
+  readonly appUrl: string;
+  readonly allowLoopbackAliases: boolean;
+}
+
+export type HubCsrfCheckResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
+
+function isCsrfExemptPath(path: string): boolean {
+  return (
+    path === '/api/v1' ||
+    path.startsWith('/api/v1/') ||
+    path === '/api/mcp' ||
+    path.startsWith('/api/mcp/')
+  );
+}
+
+/**
+ * Enforce same-origin checks on state-changing hub requests.
+ *
+ * Requires `Sec-Fetch-Site: same-origin` when present, plus an `Origin` (or
+ * `Referer` origin fallback) matching `APP_URL` (or dev loopback aliases on the
+ * same protocol and port). Stops preview subdomains (`same-site`, cross-origin)
+ * and sandboxed iframes (`Origin: null`) from submitting forms with hub cookies.
+ */
+export function checkHubCsrf(input: HubCsrfCheckInput): HubCsrfCheckResult {
+  const method = input.method.trim().toUpperCase();
+  if (!HUB_STATE_CHANGING_METHODS.has(method)) {
+    return { ok: true };
+  }
+
+  if (isCsrfExemptPath(input.path)) {
+    return { ok: true };
+  }
+
+  const secFetchSite = input.secFetchSite?.trim().toLowerCase();
+  if (secFetchSite !== undefined && secFetchSite !== '' && secFetchSite !== 'same-origin') {
+    return {
+      ok: false,
+      reason: `Cross-origin request rejected (Sec-Fetch-Site: ${secFetchSite}).`,
+    };
+  }
+
+  let expectedUrl: URL;
+  try {
+    expectedUrl = new URL(input.appUrl);
+  } catch {
+    return { ok: false, reason: 'Invalid APP_URL configuration.' };
+  }
+
+  const rawOrigin = input.origin?.trim();
+  const rawReferer = input.referer?.trim();
+  const sourceHeader = rawOrigin && rawOrigin.length > 0 ? rawOrigin : rawReferer;
+
+  if (!sourceHeader || sourceHeader.length === 0) {
+    return { ok: false, reason: 'Missing Origin or Referer header.' };
+  }
+
+  let sourceUrl: URL;
+  try {
+    sourceUrl = new URL(sourceHeader);
+  } catch {
+    return { ok: false, reason: 'Malformed Origin or Referer header.' };
+  }
+
+  if (sourceUrl.origin === 'null') {
+    return { ok: false, reason: 'Opaque Origin is not allowed.' };
+  }
+
+  if (sourceUrl.origin === expectedUrl.origin) {
+    return { ok: true };
+  }
+
+  if (
+    input.allowLoopbackAliases &&
+    HUB_LOOPBACK_HOSTS.has(sourceUrl.hostname.toLowerCase()) &&
+    sourceUrl.protocol === expectedUrl.protocol &&
+    sourceUrl.port === expectedUrl.port
+  ) {
+    return { ok: true };
+  }
+
+  return { ok: false, reason: `Origin mismatch: ${sourceUrl.origin}` };
 }

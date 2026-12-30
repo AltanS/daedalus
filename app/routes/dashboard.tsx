@@ -1,12 +1,18 @@
 import type { Route } from './+types/dashboard';
 import { Link } from 'react-router';
+import { Building2, ChevronRight, Layers, Plus, Shield } from 'lucide-react';
 import { getUser } from '#app/middleware/helpers';
 import { getUserOrganizations } from '#app/models/organizations.server';
-import { Building2, Plus, Shield, ChevronRight } from 'lucide-react';
+import { ThemeToggle } from '#app/components/theme-toggle';
+import { UserAccountMenu } from '#app/components/user-account-menu';
 
 export const handle = {
   title: 'Dashboard',
 };
+
+export function meta() {
+  return [{ title: 'Organizations | Daedalus' }];
+}
 
 export async function loader({ context }: Route.LoaderArgs) {
   const user = getUser(context);
@@ -33,14 +39,30 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
 
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-zinc-900">
-      <div className="mx-auto max-w-4xl px-4 py-12">
+      <header className="sticky top-0 z-40 flex h-16 items-center justify-between border-b border-zinc-200 bg-white/90 px-4 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-950/90">
+        <Link
+          to="/dashboard"
+          className="flex items-center gap-3 font-medium hover:opacity-80 transition-opacity"
+        >
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary">
+            <Layers className="h-5 w-5 text-primary-foreground" />
+          </div>
+          <span className="text-lg font-semibold text-foreground">Daedalus</span>
+        </Link>
+        <div className="flex items-center gap-2">
+          <UserAccountMenu user={user} />
+          <ThemeToggle />
+        </div>
+      </header>
+
+      <div className="mx-auto max-w-4xl px-4 py-10">
         {/* Header */}
         <div className="mb-8">
           <h1 className="text-3xl font-bold text-zinc-900 dark:text-zinc-100">
             Welcome back, {user.name}
           </h1>
           <p className="mt-2 text-zinc-600 dark:text-zinc-400">
-            Select an organization to get started, or create a new one.
+            Select an organization to open its playgrounds, or create a new one.
           </p>
         </div>
 
@@ -60,9 +82,7 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
                   className="group flex items-center justify-between rounded-lg border border-zinc-200 bg-white p-5 transition-all hover:border-blue-500 hover:shadow-md dark:border-zinc-700 dark:bg-zinc-800 dark:hover:border-blue-500"
                 >
                   <div>
-                    <div className="font-medium text-zinc-900 dark:text-zinc-100">
-                      {org.name}
-                    </div>
+                    <div className="font-medium text-zinc-900 dark:text-zinc-100">{org.name}</div>
                     <div className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
                       <span
                         className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${
@@ -85,7 +105,7 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
             <div className="rounded-lg border border-dashed border-zinc-300 bg-white p-8 text-center dark:border-zinc-700 dark:bg-zinc-800">
               <Building2 className="mx-auto h-12 w-12 text-zinc-400" />
               <p className="mt-4 text-zinc-600 dark:text-zinc-400">
-                You're not a member of any organizations yet.
+                You&apos;re not a member of any organizations yet.
               </p>
               <Link
                 to="/create-org"
@@ -121,9 +141,15 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
 
         {/* Account Info */}
         <div className="mt-12 rounded-lg border border-zinc-200 bg-white p-6 dark:border-zinc-700 dark:bg-zinc-800">
-          <h2 className="mb-4 text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-            Account
-          </h2>
+          <div className="mb-4 flex items-center justify-between">
+            <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">Account</h2>
+            <Link
+              to="/profile"
+              className="text-sm font-medium text-blue-600 hover:underline dark:text-blue-400"
+            >
+              View profile
+            </Link>
+          </div>
           <div className="space-y-2 text-sm">
             <p>
               <span className="text-zinc-500 dark:text-zinc-400">Email:</span>{' '}

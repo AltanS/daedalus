@@ -36,6 +36,14 @@ export interface MountMcpOptions {
   readonly path?: string;
 }
 
+const bodyParserErrorSchema = z.object({
+  status: z.number().int().optional(),
+  statusCode: z.number().int().optional(),
+  type: z.string().optional(),
+  name: z.string().optional(),
+  message: z.string().optional(),
+});
+
 function toFetchHeaders(req: Request): Headers {
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
@@ -104,8 +112,19 @@ export function mountMcpServer(app: Express, options: MountMcpOptions): void {
 
     textBodyParser(req, res, (parseErr) => {
       if (parseErr) {
-        const message = parseErr instanceof Error ? parseErr.message : 'Invalid request body';
-        res.status(400).json(rpcError(null, MCP_RPC_ERROR.invalidRequest, message));
+        const parsedErr = bodyParserErrorSchema.safeParse(parseErr);
+        const errInfo = parsedErr.success ? parsedErr.data : undefined;
+        const isTooLarge =
+          errInfo?.status === 413 ||
+          errInfo?.statusCode === 413 ||
+          errInfo?.type === 'entity.too.large' ||
+          errInfo?.name === 'PayloadTooLargeError';
+        const status = isTooLarge ? 413 : 400;
+        const message =
+          parseErr instanceof Error
+            ? parseErr.message
+            : (errInfo?.message ?? 'Invalid request body');
+        res.status(status).json(rpcError(null, MCP_RPC_ERROR.invalidRequest, message));
         return;
       }
 
@@ -119,19 +138,6 @@ async function handleAuthenticatedPost(
   res: Response,
   server: McpServer<ApiKeyAuth>,
 ): Promise<void> {
-  const token = parseBearerHeader(req.headers.authorization);
-  const authResult = await authenticateBearerToken(token);
-  if (!authResult.ok) {
-    res.status(authResult.status).json(
-      mcpAuthErrorBody(
-        authResult.status === 401
-          ? 'Unauthorized: provide an API key as Authorization: Bearer <api-key>'
-          : authResult.message,
-      ),
-    );
-    return;
-  }
-
   const controller = new AbortController();
   const onClose = (): void => {
     if (!res.writableEnded) {
@@ -141,6 +147,21 @@ async function handleAuthenticatedPost(
   res.on('close', onClose);
 
   try {
+    const token = parseBearerHeader(req.headers.authorization);
+    const authResult = await authenticateBearerToken(token);
+    if (!authResult.ok) {
+      if (!res.headersSent && !res.writableEnded) {
+        res.status(authResult.status).json(
+          mcpAuthErrorBody(
+            authResult.status === 401
+              ? 'Unauthorized: provide an API key as Authorization: Bearer <api-key>'
+              : authResult.message,
+          ),
+        );
+      }
+      return;
+    }
+
     const parsedBody = z.string().safeParse(req.body);
     const rawBody = parsedBody.success ? parsedBody.data : '';
     const answer = await handleMcpMessage(
@@ -163,6 +184,10 @@ async function handleAuthenticatedPost(
     }
 
     res.status(answer.status).json(answer.body);
+  } catch {
+    if (!res.headersSent && !res.writableEnded) {
+      res.status(500).json(rpcError(null, MCP_RPC_ERROR.server, 'Internal server error'));
+    }
   } finally {
     res.off('close', onClose);
   }

@@ -65,6 +65,7 @@ export default [
   // =============================================================================
   layout('routes/_auth.tsx', { id: '_auth' }, [
     route('/dashboard', 'routes/dashboard.tsx'),
+    route('/profile', 'routes/profile.tsx'),
     route('/select-org', 'routes/select-org.tsx'),
     route('/create-org', 'routes/create-org.tsx'),
 
@@ -91,7 +92,6 @@ export default [
       layout('routes/org/_layout.tsx', { id: '_org_layout' }, [
         route('/org/:orgSlug/playgrounds', 'routes/org/playgrounds/index.tsx'),
         route('/org/:orgSlug/dashboard', 'routes/org/dashboard.tsx'),
-        route('/org/:orgSlug/profile', 'routes/org/profile.tsx'),
         route('/org/:orgSlug/settings', 'routes/org/settings.tsx'),
         route('/org/:orgSlug/workflows', 'routes/org/workflows.tsx'),
 

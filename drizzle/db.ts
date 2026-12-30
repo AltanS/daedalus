@@ -59,9 +59,9 @@ export const db = drizzle(pool, { schema });
 // Keep client export for backward compatibility (uses pool internally)
 export const client = pool;
 
-// Periodic pool stats logging (every 60 seconds) - only in production
+// Periodic pool stats logging (every 60 seconds) - only in production, never in CLI mode
 let statsIntervalId: NodeJS.Timeout | undefined;
-if (CONFIG.app.isProduction) {
+if (CONFIG.app.isProduction && process.env.CLI_MODE !== 'true') {
   statsIntervalId = setInterval(() => {
     const stats = {
       total: pool.totalCount,
@@ -75,6 +75,7 @@ if (CONFIG.app.isProduction) {
       logger.info('Connection pool stats', stats);
     }
   }, 60000);
+  statsIntervalId.unref();
 }
 
 let poolClosed = false;

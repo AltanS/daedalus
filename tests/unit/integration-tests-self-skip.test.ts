@@ -2,7 +2,7 @@
  * Guard: every case under `tests/integration/` must self-skip without TEST_API_KEY.
  *
  * The repo's only test gate is `.githooks/pre-push` (lint → typecheck → unit →
- * content:validate → build). It deliberately does NOT run `tests/integration/`,
+ * build). It deliberately does NOT run `tests/integration/`,
  * because every case there self-skips unless `TEST_API_KEY` is set AND a server
  * listens on localhost:3456 — in the gate they would assert nothing while
  * looking green.

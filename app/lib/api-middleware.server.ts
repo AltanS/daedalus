@@ -21,7 +21,7 @@ import { z } from 'zod';
 const API_V1_PREFIX = '/api/v1/';
 
 /** A well-formed `Authorization: Bearer <token>` header. */
-const bearerHeaderSchema = z.string().regex(/^Bearer\s+\S+/i);
+const bearerHeaderSchema = z.string().trim().regex(/^bearer\s+\S+$/i);
 
 export function apiJsonMiddleware(req: Request, res: Response, next: NextFunction): void {
   if (!req.path.startsWith(API_V1_PREFIX)) {
@@ -30,7 +30,9 @@ export function apiJsonMiddleware(req: Request, res: Response, next: NextFunctio
   }
   if (!bearerHeaderSchema.safeParse(req.headers.authorization).success) {
     res.status(401).json({
-      error: 'unauthorized: missing or invalid Authorization header — provide "Authorization: Bearer <api-key>"',
+      error:
+        'unauthorized: missing or invalid Authorization header — provide "Authorization: Bearer <api-key>"',
+      code: '401',
     });
     return;
   }

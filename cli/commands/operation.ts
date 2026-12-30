@@ -3,17 +3,27 @@
  */
 
 import { Command } from 'commander';
-import { db } from '#drizzle/db';
 import { workflowOperations } from '#drizzle/schema';
 import { eq, desc, and } from 'drizzle-orm';
 import { z } from 'zod';
 import { output, outputJson, printError, printSection, c } from '../lib/output';
 import { operationColumns, printOperationDetail } from '../lib/formatters/workflow';
 import { classifyJson, jsonValueSchema, operationRowSchema } from '../lib/schemas';
-import type { JsonValue } from '../lib/transport';
+import { CliApiError, isHttpTransport, transport, type JsonValue } from '../lib/transport';
 import type { OutputFormat } from '../lib/types';
 
 const operationRowsSchema = z.array(operationRowSchema);
+
+async function getLocalOperationDb() {
+  if (isHttpTransport(transport)) {
+    throw new CliApiError(
+      'The `operation` command only supports local direct DB mode (not --remote or --prod). Use `workflow operations <workflowId>` for remote access.',
+      0,
+    );
+  }
+  const { db } = await import('#drizzle/db');
+  return db;
+}
 
 /** One-line rendering of a JSON value for the `--summary` view. */
 function describeJsonValue(value: JsonValue): string {
@@ -114,6 +124,7 @@ interface ListOperationsOptions {
 }
 
 async function listOperations(options: ListOperationsOptions): Promise<void> {
+  const db = await getLocalOperationDb();
   const limit = parseInt(options.limit, 10);
   const offset = parseInt(options.offset, 10);
 
@@ -149,6 +160,7 @@ async function listOperations(options: ListOperationsOptions): Promise<void> {
 }
 
 async function getOperation(id: string, options: { format: OutputFormat }): Promise<void> {
+  const db = await getLocalOperationDb();
   const operation = await db.query.workflowOperations.findFirst({
     where: eq(workflowOperations.id, id),
   });
@@ -168,6 +180,7 @@ async function getOperation(id: string, options: { format: OutputFormat }): Prom
 }
 
 async function getOperationData(id: string, options: { summary?: boolean }): Promise<void> {
+  const db = await getLocalOperationDb();
   const operation = await db.query.workflowOperations.findFirst({
     where: eq(workflowOperations.id, id),
   });
@@ -205,6 +218,7 @@ async function getOperationData(id: string, options: { summary?: boolean }): Pro
 }
 
 async function getOperationLogs(id: string, options: { full?: boolean }): Promise<void> {
+  const db = await getLocalOperationDb();
   const operation = await db.query.workflowOperations.findFirst({
     where: eq(workflowOperations.id, id),
   });
@@ -256,6 +270,7 @@ interface FindOperationsOptions {
 }
 
 async function findOperations(options: FindOperationsOptions): Promise<void> {
+  const db = await getLocalOperationDb();
   const limit = parseInt(options.limit, 10);
 
   // Build conditions
@@ -290,6 +305,7 @@ async function findOperations(options: FindOperationsOptions): Promise<void> {
 }
 
 async function showOperationStats(options: { workflow?: string }): Promise<void> {
+  const db = await getLocalOperationDb();
   const conditions = options.workflow
     ? eq(workflowOperations.workflowId, options.workflow)
     : undefined;

@@ -17,6 +17,15 @@ import { userDetailSchema, userListSchema } from '../lib/schemas';
 import { userColumns, printUserDetail } from '../lib/formatters/user';
 import type { OutputFormat } from '../lib/types';
 
+function parseUserId(rawId: string): number {
+  const trimmed = rawId.trim();
+  const parsed = parseInt(trimmed, 10);
+  if (Number.isNaN(parsed) || !/^\d+$/.test(trimmed) || parsed <= 0) {
+    throw new CliApiError(`Invalid user ID "${rawId}": expected a positive integer`, 0);
+  }
+  return parsed;
+}
+
 export function registerUserCommands(program: Command): void {
   const user = program
     .command('user')
@@ -47,7 +56,7 @@ export function registerUserCommands(program: Command): void {
     .description('Get user details by ID')
     .option('-f, --format <format>', 'Output format: table, json', 'table')
     .action(async (id: string, options: { format: OutputFormat }) => {
-      await getUserCmd(parseInt(id, 10), options);
+      await getUserCmd(parseUserId(id), options);
     });
 
   user
@@ -62,14 +71,14 @@ export function registerUserCommands(program: Command): void {
     .command('activate <id>')
     .description('Activate a deactivated user')
     .action(async (id: string) => {
-      await setUserActiveCmd(parseInt(id, 10), true);
+      await setUserActiveCmd(parseUserId(id), true);
     });
 
   user
     .command('deactivate <id>')
     .description('Deactivate a user')
     .action(async (id: string) => {
-      await setUserActiveCmd(parseInt(id, 10), false);
+      await setUserActiveCmd(parseUserId(id), false);
     });
 
   user
@@ -77,7 +86,7 @@ export function registerUserCommands(program: Command): void {
     .description('Grant superadmin privileges to a user')
     .option('--force', 'Skip confirmation')
     .action(async (id: string, options: { force?: boolean }) => {
-      await setSuperadminCmd(parseInt(id, 10), true, options.force);
+      await setSuperadminCmd(parseUserId(id), true, options.force);
     });
 
   user
@@ -85,7 +94,7 @@ export function registerUserCommands(program: Command): void {
     .description('Revoke superadmin privileges from a user')
     .option('--force', 'Skip confirmation')
     .action(async (id: string, options: { force?: boolean }) => {
-      await setSuperadminCmd(parseInt(id, 10), false, options.force);
+      await setSuperadminCmd(parseUserId(id), false, options.force);
     });
 }
 

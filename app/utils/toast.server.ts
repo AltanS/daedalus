@@ -1,4 +1,5 @@
 import { createCookieSessionStorage, redirect } from 'react-router';
+import { CONFIG } from '#app/config';
 import { combineHeaders } from '#app/utils/misc';
 import { ToastSchema, toastKey, type Toast, type ToastInput } from '#app/utils/toast';
 
@@ -11,8 +12,8 @@ export const toastSessionStorage = createCookieSessionStorage({
     sameSite: 'lax',
     path: '/',
     httpOnly: true,
-    secrets: [process.env.SESSION_SECRET!],
-    secure: process.env.NODE_ENV === 'production',
+    secrets: [CONFIG.session.secret],
+    secure: CONFIG.app.isProduction,
   },
 });
 

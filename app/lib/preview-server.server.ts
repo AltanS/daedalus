@@ -15,9 +15,10 @@ import type { Duplex } from 'node:stream';
 import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import { CONFIG } from '#app/config';
+import { parsePositiveInt4 } from '#app/lib/playground-schemas';
 import {
   classifyRequestHost,
-  validateLiveTargetUrl,
+  validateConfiguredLiveTargetUrl,
   type HostClassifyConfig,
 } from '#app/lib/playground-security.server';
 import {
@@ -26,7 +27,7 @@ import {
   recordLiveHealth,
 } from '#app/models/playgrounds.server';
 
-const HOP_BY_HOP_HEADERS = new Set([
+const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
   'connection',
   'keep-alive',
   'proxy-authenticate',
@@ -37,7 +38,14 @@ const HOP_BY_HOP_HEADERS = new Set([
   'upgrade',
 ]);
 
-const HUB_SESSION_COOKIES = new Set(['_session', '__Host-_session']);
+const HUB_SESSION_COOKIES: ReadonlySet<string> = new Set([
+  '_session',
+  '__Host-_session',
+  'en_toast',
+]);
+
+const BODYLESS_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'DELETE', 'OPTIONS']);
+const WS_CONNECT_TIMEOUT_MS = 10_000;
 
 /** Active proxied sockets tracked so `gracefulShutdown` can close them cleanly. */
 const activeProxySockets = new Set<Duplex>();
@@ -62,6 +70,14 @@ function getHostClassifyConfig(): HostClassifyConfig {
     previewBaseDomain: CONFIG.daedalus.previewBaseDomain,
     allowLoopbackAliases: CONFIG.app.isDevelopment,
   };
+}
+
+function isPlaygroundExpiredOrArchived(pg: {
+  readonly archivedAt: Date | null;
+  readonly keepForever: boolean;
+  readonly expiresAt: Date;
+}): boolean {
+  return pg.archivedAt !== null || (!pg.keepForever && pg.expiresAt.getTime() < Date.now());
 }
 
 function escapeHtml(text: string): string {
@@ -91,7 +107,11 @@ function renderStatusHtml(title: string, message: string): string {
 </html>`;
 }
 
-function stripHubCookies(cookieHeader: string): string {
+/**
+ * Strip Daedalus hub session/toast cookies before forwarding a `Cookie` header
+ * to a proxied live app.
+ */
+export function stripHubCookies(cookieHeader: string): string {
   return cookieHeader
     .split(';')
     .map((part) => part.trim())
@@ -104,48 +124,133 @@ function stripHubCookies(cookieHeader: string): string {
 }
 
 /**
- * Strip `Domain=...` from Set-Cookie headers returned by proxied live apps so
- * a proxied app can never set a parent-domain cookie shadowing hub cookies.
+ * Strip `Domain=...` (including optional whitespace around `=`) from Set-Cookie
+ * headers returned by proxied live apps so a proxied app can never set a
+ * parent-domain cookie shadowing hub cookies.
  */
 export function sanitizeProxySetCookie(header: string): string {
   return header
     .split(';')
     .map((part) => part.trim())
-    .filter((part) => !part.toLowerCase().startsWith('domain='))
+    .filter((part) => part.length > 0 && !/^domain\s*=/i.test(part))
     .join('; ');
 }
 
 /**
- * Remove `frame-ancestors` from a proxied app's CSP so Daedalus's viewer
- * iframe can frame it cleanly.
+ * Remove `frame-ancestors` from a single CSP header so Daedalus's viewer
+ * iframe can frame the proxied app cleanly.
  */
 export function stripCspFrameAncestors(csp: string): string {
   return csp
     .split(';')
     .map((directive) => directive.trim())
-    .filter((directive) => directive.length > 0 && !directive.toLowerCase().startsWith('frame-ancestors'))
+    .filter(
+      (directive) =>
+        directive.length > 0 && !directive.toLowerCase().startsWith('frame-ancestors'),
+    )
     .join('; ');
 }
 
 /**
- * Rewrite a proxied response's `Location` header if it redirects to the target
- * origin, mapping it back to the preview subdomain origin.
+ * Sanitize one or multiple `Content-Security-Policy` response headers
+ * independently without merging separate policy headers into one string.
+ */
+export function sanitizeCspHeaderValue(value: string | string[]): string | string[] | null {
+  if (Array.isArray(value)) {
+    const cleaned = value.map(stripCspFrameAncestors).filter((item) => item.length > 0);
+    return cleaned.length > 0 ? cleaned : null;
+  }
+  const cleaned = stripCspFrameAncestors(value);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * Rewrite a proxied response's `Location` header if its origin matches the
+ * upstream target origin, mapping it back to the preview subdomain origin.
  */
 export function rewriteProxyLocation(
   location: string,
   targetOrigin: string,
   previewOrigin: string,
 ): string {
-  if (location.startsWith(targetOrigin)) {
-    return `${previewOrigin}${location.slice(targetOrigin.length)}`;
+  let parsedTarget: URL;
+  let parsedLocation: URL;
+  try {
+    parsedTarget = new URL(targetOrigin);
+    parsedLocation = new URL(location);
+  } catch {
+    return location;
   }
-  return location;
+
+  if (parsedLocation.origin !== parsedTarget.origin) {
+    return location;
+  }
+
+  const cleanPreviewOrigin = previewOrigin.replace(/\/+$/, '');
+  return `${cleanPreviewOrigin}${parsedLocation.pathname}${parsedLocation.search}${parsedLocation.hash}`;
 }
 
-function parseVersionQuery(raw: string | undefined): number | null {
-  if (!raw || !/^\d+$/.test(raw)) return null;
-  const parsed = Number.parseInt(raw, 10);
-  return parsed > 0 ? parsed : null;
+function stripWeakPrefix(tag: string): string {
+  const trimmed = tag.trim();
+  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
+}
+
+/**
+ * RFC 9110 weak comparison for `If-None-Match` supporting `*`, `W/"..."`,
+ * and comma-separated ETag lists.
+ */
+export function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === '*') return true;
+
+  const target = stripWeakPrefix(etag);
+  const tokenPattern = /(?:W\/)?"(?:[^"\\]|\\.)*"|\*/g;
+  for (const match of trimmed.matchAll(tokenPattern)) {
+    const candidate = match[0];
+    if (candidate === '*') return true;
+    if (stripWeakPrefix(candidate) === target) return true;
+  }
+  return false;
+}
+
+function collectHopByHopHeaders(connectionHeader: string | string[] | undefined): Set<string> {
+  const set = new Set(HOP_BY_HOP_HEADERS);
+  if (connectionHeader === undefined) return set;
+  const raw = Array.isArray(connectionHeader) ? connectionHeader.join(',') : connectionHeader;
+  for (const token of raw.split(',')) {
+    const name = token.trim().toLowerCase();
+    if (name.length > 0) set.add(name);
+  }
+  return set;
+}
+
+function appendForwardedFor(
+  existing: string | string[] | undefined,
+  remoteAddress: string | undefined,
+): string | undefined {
+  const existingStr =
+    existing === undefined
+      ? ''
+      : (Array.isArray(existing) ? existing.join(', ') : existing).trim();
+  const addr = remoteAddress?.trim() ?? '';
+  if (existingStr.length > 0 && addr.length > 0) {
+    return `${existingStr}, ${addr}`;
+  }
+  if (existingStr.length > 0) return existingStr;
+  if (addr.length > 0) return addr;
+  return undefined;
+}
+
+function resolveUpgradeProto(req: IncomingMessage): string {
+  if (CONFIG.server.trustProxy) {
+    const raw = req.headers['x-forwarded-proto'];
+    const first = (Array.isArray(raw) ? raw[0] : raw)?.split(',')[0]?.trim().toLowerCase();
+    if (first === 'https' || first === 'http') {
+      return first;
+    }
+  }
+  return req.socket instanceof tls.TLSSocket ? 'https' : 'http';
 }
 
 function getAppOrigin(): string {
@@ -170,17 +275,28 @@ async function handleStaticPreview(
     'Cache-Control': 'private, no-cache',
   };
 
-  if (pg.archivedAt !== null || (!pg.keepForever && pg.expiresAt.getTime() < Date.now())) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res
+      .status(405)
+      .set({ ...baseHeaders, Allow: 'GET, HEAD' })
+      .type('text/plain')
+      .send('Method Not Allowed\n');
+    return;
+  }
+
+  if (isPlaygroundExpiredOrArchived(pg)) {
     res
       .status(410)
       .set(baseHeaders)
       .type('text/html; charset=utf-8')
-      .send(renderStatusHtml('Playground Archived', `Playground "${slug}" is archived or expired.`));
+      .send(
+        renderStatusHtml('Playground Archived', `Playground "${slug}" is archived or expired.`),
+      );
     return;
   }
 
   const parsedV = z.string().safeParse(req.query['v']);
-  const queryVersion = parsedV.success ? parseVersionQuery(parsedV.data) : null;
+  const queryVersion = parsedV.success ? parsePositiveInt4(parsedV.data) : undefined;
   const version = queryVersion ?? pg.currentVersion;
 
   const rev = await getRevisionForPreview(pg.id, version);
@@ -199,7 +315,7 @@ async function handleStaticPreview(
   }
 
   const etag = `"${rev.sha256}"`;
-  if (req.headers['if-none-match'] === etag) {
+  if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
     res.status(304).set({ ...baseHeaders, ETag: etag }).end();
     return;
   }
@@ -216,12 +332,15 @@ function buildForwardHeaders(
   targetUrl: URL,
   proto: string,
 ): http.OutgoingHttpHeaders {
+  const hopByHop = collectHopByHopHeaders(req.headers.connection);
   const out: http.OutgoingHttpHeaders = {};
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
     const lower = key.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-    if (lower === 'host') continue;
+    if (hopByHop.has(lower)) continue;
+    if (lower === 'host' || lower === 'x-forwarded-for' || lower === 'x-forwarded-proto') {
+      continue;
+    }
     if (lower === 'cookie') {
       const joined = Array.isArray(value) ? value.join('; ') : value;
       const cleaned = stripHubCookies(joined);
@@ -236,6 +355,10 @@ function buildForwardHeaders(
     out['x-forwarded-host'] = req.headers.host;
   }
   out['x-forwarded-proto'] = proto;
+  const xff = appendForwardedFor(req.headers['x-forwarded-for'], req.socket.remoteAddress);
+  if (xff !== undefined) {
+    out['x-forwarded-for'] = xff;
+  }
   return out;
 }
 
@@ -245,18 +368,15 @@ function handleLiveHttpProxy(
   res: Response,
   pg: NonNullable<Awaited<ReturnType<typeof getPlaygroundForPreviewBySlug>>>,
 ): void {
-  if (pg.archivedAt !== null || !pg.targetUrl) {
+  if (isPlaygroundExpiredOrArchived(pg) || !pg.targetUrl) {
     res
       .status(410)
       .type('text/html; charset=utf-8')
-      .send(renderStatusHtml('Live App Stopped', `Live app "${slug}" is archived.`));
+      .send(renderStatusHtml('Live App Stopped', `Live app "${slug}" is archived or expired.`));
     return;
   }
 
-  const validated = validateLiveTargetUrl(pg.targetUrl, {
-    allowLoopback: CONFIG.daedalus.allowLoopbackProxyTargets,
-    hubPort: CONFIG.server.port,
-  });
+  const validated = validateConfiguredLiveTargetUrl(pg.targetUrl);
   if (!validated.ok) {
     res
       .status(502)
@@ -271,6 +391,7 @@ function handleLiveHttpProxy(
   const previewOrigin = `${proto}://${previewHost}`;
   const headers = buildForwardHeaders(req, target, proto);
 
+  let activeProxyRes: IncomingMessage | null = null;
   const transport = target.protocol === 'https:' ? https : http;
   const proxyReq = transport.request(
     {
@@ -283,24 +404,25 @@ function handleLiveHttpProxy(
       timeout: 30_000,
     },
     (proxyRes) => {
+      activeProxyRes = proxyRes;
       if (proxyRes.socket) trackSocket(proxyRes.socket);
 
+      const hopByHop = collectHopByHopHeaders(proxyRes.headers.connection);
       const responseHeaders: Record<string, string | string[]> = {};
       for (const [key, value] of Object.entries(proxyRes.headers)) {
         if (value === undefined) continue;
         const lower = key.toLowerCase();
-        if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+        if (hopByHop.has(lower)) continue;
         if (lower === 'x-frame-options') continue;
 
         if (lower === 'content-security-policy') {
-          const rawCsp = Array.isArray(value) ? value.join('; ') : value;
-          const cleaned = stripCspFrameAncestors(rawCsp);
-          if (cleaned.length > 0) responseHeaders[lower] = cleaned;
+          const cleaned = sanitizeCspHeaderValue(value);
+          if (cleaned !== null) responseHeaders[lower] = cleaned;
           continue;
         }
 
         if (lower === 'location') {
-          const rawLoc = Array.isArray(value) ? value[0] ?? '' : value;
+          const rawLoc = Array.isArray(value) ? (value[0] ?? '') : value;
           responseHeaders[lower] = rewriteProxyLocation(rawLoc, target.origin, previewOrigin);
           continue;
         }
@@ -318,6 +440,12 @@ function handleLiveHttpProxy(
         void recordLiveHealth(pg.id, 'online').catch(() => undefined);
       }
 
+      proxyRes.on('error', () => {
+        if (!res.destroyed) {
+          res.destroy();
+        }
+      });
+
       res.writeHead(proxyRes.statusCode ?? 502, responseHeaders);
       proxyRes.pipe(res);
     },
@@ -334,7 +462,9 @@ function handleLiveHttpProxy(
   proxyReq.on('error', () => {
     void recordLiveHealth(pg.id, 'offline').catch(() => undefined);
     if (res.headersSent) {
-      res.end();
+      if (!res.destroyed) {
+        res.destroy();
+      }
       return;
     }
     const hint = pg.sourceMachine ? ` on ${pg.sourceMachine}` : '';
@@ -349,13 +479,30 @@ function handleLiveHttpProxy(
       );
   });
 
+  req.on('error', () => {
+    proxyReq.destroy();
+  });
+
   res.on('close', () => {
-    if (!proxyReq.writableEnded) {
-      proxyReq.destroy();
+    if (!res.writableEnded) {
+      if (!proxyReq.writableEnded) {
+        proxyReq.destroy();
+      }
+      if (activeProxyRes && !activeProxyRes.destroyed) {
+        activeProxyRes.destroy();
+      }
     }
   });
 
-  req.pipe(proxyReq);
+  const hasRequestBody =
+    req.headers['content-length'] !== undefined ||
+    req.headers['transfer-encoding'] !== undefined;
+
+  if (BODYLESS_METHODS.has(req.method.toUpperCase()) && !hasRequestBody) {
+    proxyReq.end();
+  } else {
+    req.pipe(proxyReq);
+  }
 }
 
 /**
@@ -428,19 +575,34 @@ export function createPreviewUpgradeHandler(isDevelopment: boolean) {
     const { slug } = classification;
     trackSocket(clientSocket);
 
+    let upstream: Socket | null = null;
+    clientSocket.on('error', () => {
+      upstream?.destroy();
+    });
+    clientSocket.on('close', () => {
+      upstream?.destroy();
+    });
+
     void (async () => {
       try {
         const pg = await getPlaygroundForPreviewBySlug(slug);
-        if (!pg || pg.kind !== 'live' || pg.archivedAt !== null || !pg.targetUrl) {
+        if (clientSocket.destroyed) {
+          return;
+        }
+
+        if (!pg || pg.kind !== 'live' || !pg.targetUrl) {
           clientSocket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
           clientSocket.destroy();
           return;
         }
 
-        const validated = validateLiveTargetUrl(pg.targetUrl, {
-          allowLoopback: CONFIG.daedalus.allowLoopbackProxyTargets,
-          hubPort: CONFIG.server.port,
-        });
+        if (isPlaygroundExpiredOrArchived(pg)) {
+          clientSocket.write('HTTP/1.1 410 Gone\r\nConnection: close\r\n\r\n');
+          clientSocket.destroy();
+          return;
+        }
+
+        const validated = validateConfiguredLiveTargetUrl(pg.targetUrl);
         if (!validated.ok) {
           clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
           clientSocket.destroy();
@@ -450,30 +612,49 @@ export function createPreviewUpgradeHandler(isDevelopment: boolean) {
         const target = validated.url;
         const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
         const host = target.hostname.replace(/^\[|\]$/g, '');
+        const isTls = target.protocol === 'https:';
 
-        const upstream: Socket =
-          target.protocol === 'https:'
-            ? tls.connect({ host, port })
-            : net.connect({ host, port });
+        const socket: Socket = isTls ? tls.connect({ host, port }) : net.connect({ host, port });
+        upstream = socket;
+        trackSocket(socket);
 
-        trackSocket(upstream);
+        let connected = false;
+        socket.setTimeout(WS_CONNECT_TIMEOUT_MS, () => {
+          if (!connected) {
+            socket.destroy(new Error('Upstream WebSocket connect timed out'));
+          }
+        });
 
-        upstream.once('connect', () => {
+        const connectEvent = isTls ? 'secureConnect' : 'connect';
+        socket.once(connectEvent, () => {
+          connected = true;
+          socket.setTimeout(0);
+          if (clientSocket.destroyed) {
+            socket.destroy();
+            return;
+          }
+
           const reqPath = req.url || '/';
           const lines: string[] = [`${req.method || 'GET'} ${reqPath} HTTP/1.1`];
-          const seenHost = new Set<string>();
+          const seenHeaders = new Set<string>();
 
           for (const [key, value] of Object.entries(req.headers)) {
             if (value === undefined) continue;
             const lower = key.toLowerCase();
-            if (lower === 'host') continue;
+            if (
+              lower === 'host' ||
+              lower === 'x-forwarded-proto' ||
+              lower === 'x-forwarded-for'
+            ) {
+              continue;
+            }
             if (lower === 'cookie') {
               const joined = Array.isArray(value) ? value.join('; ') : value;
               const cleaned = stripHubCookies(joined);
               if (cleaned.length > 0) lines.push(`cookie: ${cleaned}`);
               continue;
             }
-            seenHost.add(lower);
+            seenHeaders.add(lower);
             if (Array.isArray(value)) {
               for (const item of value) {
                 lines.push(`${key}: ${item}`);
@@ -484,34 +665,36 @@ export function createPreviewUpgradeHandler(isDevelopment: boolean) {
           }
 
           lines.push(`host: ${target.host}`);
-          if (req.headers.host && !seenHost.has('x-forwarded-host')) {
+          if (req.headers.host && !seenHeaders.has('x-forwarded-host')) {
             lines.push(`x-forwarded-host: ${req.headers.host}`);
           }
-          if (!seenHost.has('x-forwarded-proto')) {
-            lines.push(`x-forwarded-proto: ${target.protocol.replace(':', '')}`);
+          lines.push(`x-forwarded-proto: ${resolveUpgradeProto(req)}`);
+          const xff = appendForwardedFor(
+            req.headers['x-forwarded-for'],
+            req.socket.remoteAddress,
+          );
+          if (xff !== undefined) {
+            lines.push(`x-forwarded-for: ${xff}`);
           }
           lines.push('', '');
 
-          upstream.write(lines.join('\r\n'));
+          socket.write(lines.join('\r\n'));
           if (head.length > 0) {
-            upstream.write(head);
+            socket.write(head);
           }
 
-          upstream.pipe(clientSocket);
-          clientSocket.pipe(upstream);
+          socket.pipe(clientSocket);
+          clientSocket.pipe(socket);
         });
 
-        upstream.on('error', () => {
+        socket.on('error', () => {
           void recordLiveHealth(pg.id, 'offline').catch(() => undefined);
+          if (!connected && !clientSocket.destroyed) {
+            clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+          }
           clientSocket.destroy();
         });
-        clientSocket.on('error', () => {
-          upstream.destroy();
-        });
-        clientSocket.on('close', () => {
-          upstream.destroy();
-        });
-        upstream.on('close', () => {
+        socket.on('close', () => {
           clientSocket.destroy();
         });
       } catch {

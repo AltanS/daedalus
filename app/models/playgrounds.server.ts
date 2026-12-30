@@ -1,13 +1,30 @@
 /**
  * Daedalus Playgrounds domain model.
  *
- * Tenant-scoped operations go through `tenantDb(ctx)`. Global slug uniqueness
+ * Tenant-scoped operations go through `tenantDb(ctx)` or explicit
+ * `organizationId` predicates inside transactions. Global slug uniqueness
  * and subdomain preview dispatch use `getRawDb()` with explicit org checks so
  * one organization can never overwrite or hijack another organization's slug.
  */
 
 import { createHash } from 'node:crypto';
-import { and, desc, eq, ilike, isNotNull, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm';
+import {
+  and,
+  count,
+  desc,
+  eq,
+  exists,
+  ilike,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  or,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
+import { z } from 'zod';
 import {
   playgrounds,
   playgroundRevisions,
@@ -25,21 +42,21 @@ import {
 } from '#drizzle/schema';
 import { asTenantRow, asTenantRows, getRawDb, tenantDb, type TenantCtx } from '#drizzle/tenant-db';
 import { CONFIG } from '#app/config';
+import { PlaygroundError } from '#app/lib/playground-schemas';
 import {
   generateSlugFromTitle,
-  validateLiveTargetUrl,
+  validateConfiguredLiveTargetUrl,
   validateSlug,
 } from '#app/lib/playground-security.server';
 
-export class PlaygroundError extends Error {
-  constructor(
-    message: string,
-    readonly status: 400 | 404 | 409 | 410 | 413 = 400,
-  ) {
-    super(message);
-    this.name = 'PlaygroundError';
-  }
-}
+export { PlaygroundError };
+
+const MAX_AUTO_SLUG_ATTEMPTS = 3;
+const uuidSchema = z.string().uuid();
+const pgErrorCodeSchema = z.object({
+  code: z.string().optional(),
+  cause: z.object({ code: z.string().optional() }).optional(),
+});
 
 export interface PlaygroundSummary extends SelectPlayground {
   readonly latestReview: SelectPlaygroundReview | null;
@@ -62,6 +79,18 @@ function requireAnd(...conditions: SQL[]): SQL {
     throw new PlaygroundError('Failed to compose SQL filter.', 400);
   }
   return combined;
+}
+
+function isPgUniqueViolation(cause: unknown): boolean {
+  const parsed = pgErrorCodeSchema.safeParse(cause);
+  if (!parsed.success) return false;
+  return parsed.data.code === '23505' || parsed.data.cause?.code === '23505';
+}
+
+function cleanOptionalField(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function defaultExpiryDate(ttlDays?: number): Date {
@@ -93,10 +122,7 @@ function normalizeTags(tags: readonly string[] | undefined): string[] {
 // =============================================================================
 
 export async function probeLiveTargetUrl(targetUrl: string): Promise<PlaygroundHealthStatus> {
-  const validated = validateLiveTargetUrl(targetUrl, {
-    allowLoopback: CONFIG.daedalus.allowLoopbackProxyTargets,
-    hubPort: CONFIG.server.port,
-  });
+  const validated = validateConfiguredLiveTargetUrl(targetUrl);
   if (!validated.ok) {
     return 'offline';
   }
@@ -107,6 +133,7 @@ export async function probeLiveTargetUrl(targetUrl: string): Promise<PlaygroundH
       redirect: 'manual',
       signal: AbortSignal.timeout(3_000),
     });
+    await res.body?.cancel().catch(() => undefined);
     // Any HTTP response (even 302, 401, 404, 405) proves the server is listening.
     return res.status > 0 ? 'online' : 'offline';
   } catch {
@@ -138,7 +165,7 @@ export async function recordLiveHealth(
 
 export interface PublishStaticInput {
   readonly slug?: string;
-  readonly title: string;
+  readonly title?: string;
   readonly html: string;
   readonly summary?: string;
   readonly project?: string | null;
@@ -172,202 +199,240 @@ export async function publishStaticPlayground(
     );
   }
 
-  let resolvedSlug: string;
-  if (input.slug !== undefined && input.slug.trim() !== '') {
-    const check = validateSlug(input.slug);
+  const explicitSlugRaw = input.slug?.trim() ?? '';
+  const hasExplicitSlug = explicitSlugRaw.length > 0;
+  let validatedExplicitSlug: string | null = null;
+  if (hasExplicitSlug) {
+    const check = validateSlug(explicitSlugRaw);
     if (!check.ok) {
       throw new PlaygroundError(check.reason, 400);
     }
-    resolvedSlug = check.slug;
-  } else {
-    resolvedSlug = generateSlugFromTitle(input.title);
+    validatedExplicitSlug = check.slug;
   }
 
+  const cleanTitle = input.title?.trim() ?? '';
   const hash = sha256Hex(input.html);
   const expiresAt = defaultExpiryDate(input.ttlDays);
   const cleanTags = input.tags !== undefined ? normalizeTags(input.tags) : undefined;
+  const maxAttempts = hasExplicitSlug ? 1 : MAX_AUTO_SLUG_ATTEMPTS;
 
-  return getRawDb().transaction(async (tx) => {
-    // Lock existing row globally by slug to prevent cross-org hijack and version races.
-    const [existing] = await tx
-      .select()
-      .from(playgrounds)
-      .where(eq(playgrounds.slug, resolvedSlug))
-      .for('update')
-      .limit(1);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const resolvedSlug =
+      validatedExplicitSlug ?? generateSlugFromTitle(cleanTitle || 'playground');
 
-    if (existing) {
-      if (existing.organizationId !== ctx.orgId) {
-        throw new PlaygroundError(`Slug "${resolvedSlug}" is already taken.`, 409);
-      }
-      if (existing.archivedAt !== null) {
-        throw new PlaygroundError(
-          `Slug "${resolvedSlug}" was archived and cannot be reused. Choose a new slug.`,
-          409,
-        );
-      }
-      if (existing.kind !== 'static') {
-        throw new PlaygroundError(
-          `Slug "${resolvedSlug}" is registered as a live app, not a static playground.`,
-          409,
-        );
-      }
+    try {
+      const outcome = await getRawDb().transaction(async (tx): Promise<PublishStaticResult | null> => {
+        // Lock existing row globally by slug to prevent cross-org hijack and version races.
+        const [existing] = await tx
+          .select()
+          .from(playgrounds)
+          .where(eq(playgrounds.slug, resolvedSlug))
+          .for('update')
+          .limit(1);
 
-      // Check latest revision for SHA-256 deduplication.
-      const [latestRev] = await tx
-        .select({
-          id: playgroundRevisions.id,
-          version: playgroundRevisions.version,
-          changelog: playgroundRevisions.changelog,
-          sizeBytes: playgroundRevisions.sizeBytes,
-          sha256: playgroundRevisions.sha256,
-          purgedAt: playgroundRevisions.purgedAt,
-          createdAt: playgroundRevisions.createdAt,
-        })
-        .from(playgroundRevisions)
-        .where(
-          and(
-            eq(playgroundRevisions.playgroundId, existing.id),
-            eq(playgroundRevisions.version, existing.currentVersion),
-          ),
-        )
-        .limit(1);
+        if (existing) {
+          // Never silently overwrite an existing playground when the slug was auto-generated.
+          if (!hasExplicitSlug) {
+            return null;
+          }
+          if (existing.organizationId !== ctx.orgId) {
+            throw new PlaygroundError(`Slug "${resolvedSlug}" is already taken.`, 409);
+          }
+          if (existing.archivedAt !== null) {
+            throw new PlaygroundError(
+              `Slug "${resolvedSlug}" was archived and cannot be reused. Choose a new slug.`,
+              409,
+            );
+          }
+          if (existing.kind !== 'static') {
+            throw new PlaygroundError(
+              `Slug "${resolvedSlug}" is registered as a live app, not a static playground.`,
+              409,
+            );
+          }
 
-      const isDuplicate = latestRev !== undefined && latestRev.sha256 === hash;
-      const nextVersion = isDuplicate ? existing.currentVersion : existing.currentVersion + 1;
+          // Check latest revision for SHA-256 deduplication.
+          const [latestRev] = await tx
+            .select({
+              id: playgroundRevisions.id,
+              version: playgroundRevisions.version,
+              changelog: playgroundRevisions.changelog,
+              sizeBytes: playgroundRevisions.sizeBytes,
+              sha256: playgroundRevisions.sha256,
+              purgedAt: playgroundRevisions.purgedAt,
+              createdAt: playgroundRevisions.createdAt,
+            })
+            .from(playgroundRevisions)
+            .where(
+              and(
+                eq(playgroundRevisions.playgroundId, existing.id),
+                eq(playgroundRevisions.version, existing.currentVersion),
+              ),
+            )
+            .limit(1);
 
-      const [updated] = await tx
-        .update(playgrounds)
-        .set({
-          title: input.title.trim() || existing.title,
-          summary: input.summary !== undefined ? input.summary.trim() : existing.summary,
-          project: input.project !== undefined ? input.project : existing.project,
-          tags: cleanTags !== undefined ? cleanTags : existing.tags,
-          sourceMachine:
-            input.sourceMachine !== undefined ? input.sourceMachine : existing.sourceMachine,
-          sourceAgent: input.sourceAgent !== undefined ? input.sourceAgent : existing.sourceAgent,
-          sourceSession:
-            input.sourceSession !== undefined ? input.sourceSession : existing.sourceSession,
-          expiresAt: input.ttlDays !== undefined ? expiresAt : existing.expiresAt,
-          currentVersion: nextVersion,
-          updatedAt: new Date(),
-        })
-        .where(and(eq(playgrounds.id, existing.id), eq(playgrounds.organizationId, ctx.orgId)))
-        .returning();
+          const isDuplicate = latestRev !== undefined && latestRev.sha256 === hash;
+          const nextVersion = isDuplicate ? existing.currentVersion : existing.currentVersion + 1;
 
-      if (!updated) {
-        throw new PlaygroundError('Failed to update playground.', 400);
-      }
+          const [updated] = await tx
+            .update(playgrounds)
+            .set({
+              title: cleanTitle || existing.title,
+              summary: input.summary !== undefined ? input.summary.trim() : existing.summary,
+              project:
+                input.project !== undefined ? cleanOptionalField(input.project) : existing.project,
+              tags: cleanTags !== undefined ? cleanTags : existing.tags,
+              sourceMachine:
+                input.sourceMachine !== undefined
+                  ? cleanOptionalField(input.sourceMachine)
+                  : existing.sourceMachine,
+              sourceAgent:
+                input.sourceAgent !== undefined
+                  ? cleanOptionalField(input.sourceAgent)
+                  : existing.sourceAgent,
+              sourceSession:
+                input.sourceSession !== undefined
+                  ? cleanOptionalField(input.sourceSession)
+                  : existing.sourceSession,
+              expiresAt: input.ttlDays !== undefined ? expiresAt : existing.expiresAt,
+              currentVersion: nextVersion,
+              updatedAt: new Date(),
+            })
+            .where(and(eq(playgrounds.id, existing.id), eq(playgrounds.organizationId, ctx.orgId)))
+            .returning();
 
-      if (isDuplicate && latestRev) {
-        return { playground: updated, revision: latestRev, deduplicated: true };
-      }
+          if (!updated) {
+            throw new PlaygroundError('Failed to update playground.', 400);
+          }
 
-      const [createdRev] = await tx
-        .insert(playgroundRevisions)
-        .values({
-          organizationId: ctx.orgId,
-          playgroundId: existing.id,
-          version: nextVersion,
-          html: input.html,
-          changelog: input.changelog?.trim() || null,
-          sizeBytes,
-          sha256: hash,
-        })
-        .returning({
-          id: playgroundRevisions.id,
-          version: playgroundRevisions.version,
-          changelog: playgroundRevisions.changelog,
-          sizeBytes: playgroundRevisions.sizeBytes,
-          sha256: playgroundRevisions.sha256,
-          purgedAt: playgroundRevisions.purgedAt,
-          createdAt: playgroundRevisions.createdAt,
-        });
+          if (isDuplicate && latestRev) {
+            return { playground: updated, revision: latestRev, deduplicated: true };
+          }
 
-      if (!createdRev) {
-        throw new PlaygroundError('Failed to save playground revision.', 400);
-      }
+          const [createdRev] = await tx
+            .insert(playgroundRevisions)
+            .values({
+              organizationId: ctx.orgId,
+              playgroundId: existing.id,
+              version: nextVersion,
+              html: input.html,
+              changelog: input.changelog?.trim() || null,
+              sizeBytes,
+              sha256: hash,
+            })
+            .returning({
+              id: playgroundRevisions.id,
+              version: playgroundRevisions.version,
+              changelog: playgroundRevisions.changelog,
+              sizeBytes: playgroundRevisions.sizeBytes,
+              sha256: playgroundRevisions.sha256,
+              purgedAt: playgroundRevisions.purgedAt,
+              createdAt: playgroundRevisions.createdAt,
+            });
 
-      // Cancel any pending review bound to an older version (T6).
-      await tx
-        .update(playgroundReviews)
-        .set({ status: 'cancelled', updatedAt: new Date() })
-        .where(
-          and(
-            eq(playgroundReviews.playgroundId, existing.id),
-            eq(playgroundReviews.organizationId, ctx.orgId),
-            eq(playgroundReviews.status, 'pending'),
-          ),
-        );
+          if (!createdRev) {
+            throw new PlaygroundError('Failed to save playground revision.', 400);
+          }
 
-      // Enforce per-playground revision cap (T8).
-      const cutoffVersion = nextVersion - CONFIG.daedalus.maxRevisionsPerPlayground;
-      if (cutoffVersion > 0) {
-        await tx
-          .delete(playgroundRevisions)
-          .where(
-            and(
-              eq(playgroundRevisions.playgroundId, existing.id),
-              eq(playgroundRevisions.organizationId, ctx.orgId),
-              lte(playgroundRevisions.version, cutoffVersion),
-            ),
-          );
-      }
+          // Cancel any pending review bound to an older version (T6).
+          await tx
+            .update(playgroundReviews)
+            .set({ status: 'cancelled', updatedAt: new Date() })
+            .where(
+              and(
+                eq(playgroundReviews.playgroundId, existing.id),
+                eq(playgroundReviews.organizationId, ctx.orgId),
+                eq(playgroundReviews.status, 'pending'),
+              ),
+            );
 
-      return { playground: updated, revision: createdRev, deduplicated: false };
-    }
+          // Enforce per-playground revision cap (T8).
+          const cutoffVersion = nextVersion - CONFIG.daedalus.maxRevisionsPerPlayground;
+          if (cutoffVersion > 0) {
+            await tx
+              .delete(playgroundRevisions)
+              .where(
+                and(
+                  eq(playgroundRevisions.playgroundId, existing.id),
+                  eq(playgroundRevisions.organizationId, ctx.orgId),
+                  lte(playgroundRevisions.version, cutoffVersion),
+                ),
+              );
+          }
 
-    // Create new static playground + v1 revision.
-    const [created] = await tx
-      .insert(playgrounds)
-      .values({
-        organizationId: ctx.orgId,
-        slug: resolvedSlug,
-        title: input.title.trim(),
-        summary: input.summary?.trim() ?? '',
-        kind: 'static',
-        project: input.project?.trim() || null,
-        tags: cleanTags ?? [],
-        sourceMachine: input.sourceMachine?.trim() || null,
-        sourceAgent: input.sourceAgent?.trim() || null,
-        sourceSession: input.sourceSession?.trim() || null,
-        expiresAt,
-        currentVersion: 1,
-        createdByKeyId: input.createdByKeyId ?? null,
-      })
-      .returning();
+          return { playground: updated, revision: createdRev, deduplicated: false };
+        }
 
-    if (!created) {
-      throw new PlaygroundError('Failed to create playground.', 400);
-    }
+        // Create new static playground + v1 revision.
+        const [created] = await tx
+          .insert(playgrounds)
+          .values({
+            organizationId: ctx.orgId,
+            slug: resolvedSlug,
+            title: cleanTitle || resolvedSlug,
+            summary: input.summary?.trim() ?? '',
+            kind: 'static',
+            project: cleanOptionalField(input.project),
+            tags: cleanTags ?? [],
+            sourceMachine: cleanOptionalField(input.sourceMachine),
+            sourceAgent: cleanOptionalField(input.sourceAgent),
+            sourceSession: cleanOptionalField(input.sourceSession),
+            expiresAt,
+            currentVersion: 1,
+            createdByKeyId: input.createdByKeyId ?? null,
+          })
+          .returning();
 
-    const [rev] = await tx
-      .insert(playgroundRevisions)
-      .values({
-        organizationId: ctx.orgId,
-        playgroundId: created.id,
-        version: 1,
-        html: input.html,
-        changelog: input.changelog?.trim() || 'Initial version',
-        sizeBytes,
-        sha256: hash,
-      })
-      .returning({
-        id: playgroundRevisions.id,
-        version: playgroundRevisions.version,
-        changelog: playgroundRevisions.changelog,
-        sizeBytes: playgroundRevisions.sizeBytes,
-        sha256: playgroundRevisions.sha256,
-        purgedAt: playgroundRevisions.purgedAt,
-        createdAt: playgroundRevisions.createdAt,
+        if (!created) {
+          throw new PlaygroundError('Failed to create playground.', 400);
+        }
+
+        const [rev] = await tx
+          .insert(playgroundRevisions)
+          .values({
+            organizationId: ctx.orgId,
+            playgroundId: created.id,
+            version: 1,
+            html: input.html,
+            changelog: input.changelog?.trim() || 'Initial version',
+            sizeBytes,
+            sha256: hash,
+          })
+          .returning({
+            id: playgroundRevisions.id,
+            version: playgroundRevisions.version,
+            changelog: playgroundRevisions.changelog,
+            sizeBytes: playgroundRevisions.sizeBytes,
+            sha256: playgroundRevisions.sha256,
+            purgedAt: playgroundRevisions.purgedAt,
+            createdAt: playgroundRevisions.createdAt,
+          });
+
+        if (!rev) {
+          throw new PlaygroundError('Failed to create initial revision.', 400);
+        }
+
+        return { playground: created, revision: rev, deduplicated: false };
       });
 
-    if (!rev) {
-      throw new PlaygroundError('Failed to create initial revision.', 400);
+      if (outcome !== null) {
+        return outcome;
+      }
+    } catch (cause) {
+      if (isPgUniqueViolation(cause)) {
+        if (!hasExplicitSlug && attempt < maxAttempts - 1) {
+          continue;
+        }
+        throw new PlaygroundError(`Slug "${resolvedSlug}" is already taken.`, 409);
+      }
+      throw cause;
     }
+  }
 
-    return { playground: created, revision: rev, deduplicated: false };
-  });
+  throw new PlaygroundError(
+    'Failed to allocate a unique slug; please retry or provide an explicit slug.',
+    409,
+  );
 }
 
 // =============================================================================
@@ -393,121 +458,172 @@ export async function registerLiveApp(
   ctx: TenantCtx,
   input: RegisterLiveAppInput,
 ): Promise<SelectPlayground> {
-  const targetCheck = validateLiveTargetUrl(input.targetUrl, {
-    allowLoopback: CONFIG.daedalus.allowLoopbackProxyTargets,
-    hubPort: CONFIG.server.port,
-  });
+  const targetCheck = validateConfiguredLiveTargetUrl(input.targetUrl);
   if (!targetCheck.ok) {
     throw new PlaygroundError(targetCheck.reason, 400);
   }
 
-  let resolvedSlug: string;
-  if (input.slug !== undefined && input.slug.trim() !== '') {
-    const check = validateSlug(input.slug);
+  const explicitSlugRaw = input.slug?.trim() ?? '';
+  const hasExplicitSlug = explicitSlugRaw.length > 0;
+  let validatedExplicitSlug: string | null = null;
+  if (hasExplicitSlug) {
+    const check = validateSlug(explicitSlugRaw);
     if (!check.ok) {
       throw new PlaygroundError(check.reason, 400);
     }
-    resolvedSlug = check.slug;
-  } else {
-    resolvedSlug = generateSlugFromTitle(input.title);
+    validatedExplicitSlug = check.slug;
   }
 
+  const cleanTitle = input.title.trim();
   const healthStatus = await probeLiveTargetUrl(targetCheck.normalized);
   const now = new Date();
   const expiresAt = defaultExpiryDate(input.ttlDays);
   const cleanTags = input.tags !== undefined ? normalizeTags(input.tags) : undefined;
+  const maxAttempts = hasExplicitSlug ? 1 : MAX_AUTO_SLUG_ATTEMPTS;
 
-  return getRawDb().transaction(async (tx) => {
-    const [existing] = await tx
-      .select()
-      .from(playgrounds)
-      .where(eq(playgrounds.slug, resolvedSlug))
-      .for('update')
-      .limit(1);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const resolvedSlug =
+      validatedExplicitSlug ?? generateSlugFromTitle(cleanTitle || 'live-app');
 
-    if (existing) {
-      if (existing.organizationId !== ctx.orgId) {
+    try {
+      const outcome = await getRawDb().transaction(async (tx): Promise<SelectPlayground | null> => {
+        const [existing] = await tx
+          .select()
+          .from(playgrounds)
+          .where(eq(playgrounds.slug, resolvedSlug))
+          .for('update')
+          .limit(1);
+
+        if (existing) {
+          if (!hasExplicitSlug) {
+            return null;
+          }
+          if (existing.organizationId !== ctx.orgId) {
+            throw new PlaygroundError(`Slug "${resolvedSlug}" is already taken.`, 409);
+          }
+          if (existing.archivedAt !== null) {
+            throw new PlaygroundError(
+              `Slug "${resolvedSlug}" was archived and cannot be reused. Choose a new slug.`,
+              409,
+            );
+          }
+          if (existing.kind !== 'live') {
+            throw new PlaygroundError(
+              `Slug "${resolvedSlug}" is a static playground, not a live app.`,
+              409,
+            );
+          }
+
+          const targetChanged = existing.targetUrl !== targetCheck.normalized;
+          const nextVersion = targetChanged ? existing.currentVersion + 1 : existing.currentVersion;
+
+          const updateValues: Partial<typeof playgrounds.$inferInsert> = {
+            title: cleanTitle || existing.title,
+            summary: input.summary !== undefined ? input.summary.trim() : existing.summary,
+            project:
+              input.project !== undefined ? cleanOptionalField(input.project) : existing.project,
+            tags: cleanTags !== undefined ? cleanTags : existing.tags,
+            targetUrl: targetCheck.normalized,
+            stopHint:
+              input.stopHint !== undefined
+                ? cleanOptionalField(input.stopHint)
+                : existing.stopHint,
+            sourceMachine:
+              input.sourceMachine !== undefined
+                ? cleanOptionalField(input.sourceMachine)
+                : existing.sourceMachine,
+            sourceAgent:
+              input.sourceAgent !== undefined
+                ? cleanOptionalField(input.sourceAgent)
+                : existing.sourceAgent,
+            sourceSession:
+              input.sourceSession !== undefined
+                ? cleanOptionalField(input.sourceSession)
+                : existing.sourceSession,
+            healthStatus,
+            lastCheckedAt: now,
+            expiresAt: input.ttlDays !== undefined ? expiresAt : existing.expiresAt,
+            currentVersion: nextVersion,
+            updatedAt: now,
+          };
+          if (healthStatus === 'online') {
+            updateValues.lastSeenOnlineAt = now;
+          }
+
+          const [updated] = await tx
+            .update(playgrounds)
+            .set(updateValues)
+            .where(and(eq(playgrounds.id, existing.id), eq(playgrounds.organizationId, ctx.orgId)))
+            .returning();
+
+          if (!updated) {
+            throw new PlaygroundError('Failed to update live app.', 400);
+          }
+
+          if (targetChanged) {
+            await tx
+              .update(playgroundReviews)
+              .set({ status: 'cancelled', updatedAt: now })
+              .where(
+                and(
+                  eq(playgroundReviews.playgroundId, existing.id),
+                  eq(playgroundReviews.organizationId, ctx.orgId),
+                  eq(playgroundReviews.status, 'pending'),
+                ),
+              );
+          }
+
+          return updated;
+        }
+
+        const [created] = await tx
+          .insert(playgrounds)
+          .values({
+            organizationId: ctx.orgId,
+            slug: resolvedSlug,
+            title: cleanTitle || resolvedSlug,
+            summary: input.summary?.trim() ?? '',
+            kind: 'live',
+            project: cleanOptionalField(input.project),
+            tags: cleanTags ?? [],
+            targetUrl: targetCheck.normalized,
+            stopHint: cleanOptionalField(input.stopHint),
+            sourceMachine: cleanOptionalField(input.sourceMachine),
+            sourceAgent: cleanOptionalField(input.sourceAgent),
+            sourceSession: cleanOptionalField(input.sourceSession),
+            healthStatus,
+            lastCheckedAt: now,
+            lastSeenOnlineAt: healthStatus === 'online' ? now : null,
+            expiresAt,
+            currentVersion: 1,
+            createdByKeyId: input.createdByKeyId ?? null,
+          })
+          .returning();
+
+        if (!created) {
+          throw new PlaygroundError('Failed to register live app.', 400);
+        }
+        return created;
+      });
+
+      if (outcome !== null) {
+        return outcome;
+      }
+    } catch (cause) {
+      if (isPgUniqueViolation(cause)) {
+        if (!hasExplicitSlug && attempt < maxAttempts - 1) {
+          continue;
+        }
         throw new PlaygroundError(`Slug "${resolvedSlug}" is already taken.`, 409);
       }
-      if (existing.archivedAt !== null) {
-        throw new PlaygroundError(
-          `Slug "${resolvedSlug}" was archived and cannot be reused. Choose a new slug.`,
-          409,
-        );
-      }
-      if (existing.kind !== 'live') {
-        throw new PlaygroundError(
-          `Slug "${resolvedSlug}" is a static playground, not a live app.`,
-          409,
-        );
-      }
-
-      const targetChanged = existing.targetUrl !== targetCheck.normalized;
-      const nextVersion = targetChanged ? existing.currentVersion + 1 : existing.currentVersion;
-
-      const updateValues: Partial<typeof playgrounds.$inferInsert> = {
-        title: input.title.trim() || existing.title,
-        summary: input.summary !== undefined ? input.summary.trim() : existing.summary,
-        project: input.project !== undefined ? input.project : existing.project,
-        tags: cleanTags !== undefined ? cleanTags : existing.tags,
-        targetUrl: targetCheck.normalized,
-        stopHint: input.stopHint !== undefined ? input.stopHint : existing.stopHint,
-        sourceMachine:
-          input.sourceMachine !== undefined ? input.sourceMachine : existing.sourceMachine,
-        sourceAgent: input.sourceAgent !== undefined ? input.sourceAgent : existing.sourceAgent,
-        sourceSession:
-          input.sourceSession !== undefined ? input.sourceSession : existing.sourceSession,
-        healthStatus,
-        lastCheckedAt: now,
-        expiresAt: input.ttlDays !== undefined ? expiresAt : existing.expiresAt,
-        currentVersion: nextVersion,
-        updatedAt: now,
-      };
-      if (healthStatus === 'online') {
-        updateValues.lastSeenOnlineAt = now;
-      }
-
-      const [updated] = await tx
-        .update(playgrounds)
-        .set(updateValues)
-        .where(and(eq(playgrounds.id, existing.id), eq(playgrounds.organizationId, ctx.orgId)))
-        .returning();
-
-      if (!updated) {
-        throw new PlaygroundError('Failed to update live app.', 400);
-      }
-      return updated;
+      throw cause;
     }
+  }
 
-    const [created] = await tx
-      .insert(playgrounds)
-      .values({
-        organizationId: ctx.orgId,
-        slug: resolvedSlug,
-        title: input.title.trim(),
-        summary: input.summary?.trim() ?? '',
-        kind: 'live',
-        project: input.project?.trim() || null,
-        tags: cleanTags ?? [],
-        targetUrl: targetCheck.normalized,
-        stopHint: input.stopHint?.trim() || null,
-        sourceMachine: input.sourceMachine?.trim() || null,
-        sourceAgent: input.sourceAgent?.trim() || null,
-        sourceSession: input.sourceSession?.trim() || null,
-        healthStatus,
-        lastCheckedAt: now,
-        lastSeenOnlineAt: healthStatus === 'online' ? now : null,
-        expiresAt,
-        currentVersion: 1,
-        createdByKeyId: input.createdByKeyId ?? null,
-      })
-      .returning();
-
-    if (!created) {
-      throw new PlaygroundError('Failed to register live app.', 400);
-    }
-    return created;
-  });
+  throw new PlaygroundError(
+    'Failed to allocate a unique slug; please retry or provide an explicit slug.',
+    409,
+  );
 }
 
 // =============================================================================
@@ -521,6 +637,7 @@ export interface ListPlaygroundsFilter {
   readonly keepForever?: boolean;
   readonly waitingReview?: boolean;
   readonly includeArchived?: boolean;
+  readonly archivedOnly?: boolean;
   readonly limit?: number;
   readonly offset?: number;
 }
@@ -532,7 +649,9 @@ export async function listPlaygrounds(
   const tdb = tenantDb(ctx);
   const conditions: SQL[] = [];
 
-  if (!filter.includeArchived) {
+  if (filter.archivedOnly) {
+    conditions.push(isNotNull(playgrounds.archivedAt));
+  } else if (!filter.includeArchived) {
     conditions.push(isNull(playgrounds.archivedAt));
   }
   if (filter.kind) {
@@ -554,45 +673,85 @@ export async function listPlaygrounds(
     );
     if (searchCond) conditions.push(searchCond);
   }
+  if (filter.waitingReview) {
+    conditions.push(
+      exists(
+        getRawDb()
+          .select({ one: sql`1` })
+          .from(playgroundReviews)
+          .where(
+            and(
+              eq(playgroundReviews.organizationId, ctx.orgId),
+              eq(playgroundReviews.playgroundId, playgrounds.id),
+              eq(playgroundReviews.version, playgrounds.currentVersion),
+              eq(playgroundReviews.status, 'pending'),
+            ),
+          ),
+      ),
+    );
+  }
 
   const extra = conditions.length > 0 ? and(...conditions) : undefined;
+  const whereClause = tdb.scope(playgrounds, extra);
   const limit = Math.max(1, Math.min(100, filter.limit ?? 50));
   const offset = Math.max(0, filter.offset ?? 0);
 
-  const allMatching = asTenantRows(
-    playgrounds,
-    await tdb.select(playgrounds, extra).orderBy(desc(playgrounds.updatedAt)),
-  );
+  const [pageRows, totalRows] = await Promise.all([
+    getRawDb()
+      .select()
+      .from(playgrounds)
+      .where(whereClause)
+      .orderBy(desc(playgrounds.updatedAt))
+      .limit(limit)
+      .offset(offset),
+    getRawDb().select({ value: count() }).from(playgrounds).where(whereClause),
+  ]);
 
-  if (allMatching.length === 0) {
-    return { rows: [], total: 0 };
+  const total = Number(totalRows[0]?.value ?? 0);
+  if (pageRows.length === 0) {
+    return { rows: [], total };
   }
 
-  // Fetch latest reviews and open comment counts for this org's playgrounds.
-  const allReviews = asTenantRows(
-    playgroundReviews,
-    await tdb.select(playgroundReviews).orderBy(desc(playgroundReviews.createdAt)),
-  );
+  const pageIds = pageRows.map((pg) => pg.id);
+
+  // Fetch reviews and grouped open comment counts ONLY for the returned page.
+  const [pageReviews, openCommentCounts] = await Promise.all([
+    getRawDb()
+      .select()
+      .from(playgroundReviews)
+      .where(tdb.scope(playgroundReviews, inArray(playgroundReviews.playgroundId, pageIds)))
+      .orderBy(desc(playgroundReviews.createdAt)),
+    getRawDb()
+      .select({
+        playgroundId: playgroundComments.playgroundId,
+        openCount: count(),
+      })
+      .from(playgroundComments)
+      .where(
+        tdb.scope(
+          playgroundComments,
+          and(
+            inArray(playgroundComments.playgroundId, pageIds),
+            eq(playgroundComments.resolved, false),
+          ),
+        ),
+      )
+      .groupBy(playgroundComments.playgroundId),
+  ]);
+
   const latestReviewByPlayground = new Map<string, SelectPlaygroundReview>();
-  for (const rev of allReviews) {
+  for (const rev of pageReviews) {
     if (!latestReviewByPlayground.has(rev.playgroundId)) {
       latestReviewByPlayground.set(rev.playgroundId, rev);
     }
   }
 
-  const openComments = asTenantRows(
-    playgroundComments,
-    await tdb.select(playgroundComments, eq(playgroundComments.resolved, false)),
-  );
   const openCountByPlayground = new Map<string, number>();
-  for (const comment of openComments) {
-    openCountByPlayground.set(
-      comment.playgroundId,
-      (openCountByPlayground.get(comment.playgroundId) ?? 0) + 1,
-    );
+  for (const row of openCommentCounts) {
+    openCountByPlayground.set(row.playgroundId, Number(row.openCount));
   }
 
-  let enriched: PlaygroundSummary[] = allMatching.map((pg) => {
+  const rows: PlaygroundSummary[] = pageRows.map((pg) => {
     const latest = latestReviewByPlayground.get(pg.id) ?? null;
     // Only surface review state that matches the current revision (T6).
     const boundReview = latest && latest.version === pg.currentVersion ? latest : null;
@@ -602,12 +761,6 @@ export async function listPlaygrounds(
     });
   });
 
-  if (filter.waitingReview) {
-    enriched = enriched.filter((pg) => pg.latestReview?.status === 'pending');
-  }
-
-  const total = enriched.length;
-  const rows = enriched.slice(offset, offset + limit);
   return { rows, total };
 }
 
@@ -695,7 +848,9 @@ export async function listProjects(ctx: TenantCtx): Promise<string[]> {
   const rows = await getRawDb()
     .selectDistinct({ project: playgrounds.project })
     .from(playgrounds)
-    .where(tdb.scope(playgrounds, and(isNotNull(playgrounds.project), isNull(playgrounds.archivedAt))))
+    .where(
+      tdb.scope(playgrounds, and(isNotNull(playgrounds.project), isNull(playgrounds.archivedAt))),
+    )
     .orderBy(playgrounds.project);
   return rows.map((r) => r.project).filter((p): p is string => p !== null && p.length > 0);
 }
@@ -721,24 +876,39 @@ export async function setPlaygroundKeepForever(
 }
 
 export async function archivePlayground(ctx: TenantCtx, slug: string): Promise<SelectPlayground> {
-  const pg = await getPlaygroundBySlug(ctx, slug);
-  if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
-  if (pg.archivedAt !== null) return pg;
+  const cleanSlug = slug.toLowerCase();
+  return getRawDb().transaction(async (tx) => {
+    const [pg] = await tx
+      .select()
+      .from(playgrounds)
+      .where(and(eq(playgrounds.organizationId, ctx.orgId), eq(playgrounds.slug, cleanSlug)))
+      .for('update')
+      .limit(1);
 
-  const now = new Date();
-  const tdb = tenantDb(ctx);
-  const [updated] = await tdb
-    .update(playgrounds, eq(playgrounds.id, pg.id), { archivedAt: now, updatedAt: now })
-    .returning();
-  if (!updated) throw new PlaygroundError('Failed to archive playground.', 400);
+    if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
+    if (pg.archivedAt !== null) return pg;
 
-  await tdb.update(
-    playgroundReviews,
-    requireAnd(eq(playgroundReviews.playgroundId, pg.id), eq(playgroundReviews.status, 'pending')),
-    { status: 'cancelled', updatedAt: now },
-  );
+    const now = new Date();
+    const [updated] = await tx
+      .update(playgrounds)
+      .set({ archivedAt: now, updatedAt: now })
+      .where(and(eq(playgrounds.id, pg.id), eq(playgrounds.organizationId, ctx.orgId)))
+      .returning();
+    if (!updated) throw new PlaygroundError('Failed to archive playground.', 400);
 
-  return updated;
+    await tx
+      .update(playgroundReviews)
+      .set({ status: 'cancelled', updatedAt: now })
+      .where(
+        and(
+          eq(playgroundReviews.playgroundId, pg.id),
+          eq(playgroundReviews.organizationId, ctx.orgId),
+          eq(playgroundReviews.status, 'pending'),
+        ),
+      );
+
+    return updated;
+  });
 }
 
 // =============================================================================
@@ -750,37 +920,57 @@ export async function requestPlaygroundReview(
   slug: string,
   prompt: string,
 ): Promise<{ playground: SelectPlayground; review: SelectPlaygroundReview }> {
-  const pg = await getPlaygroundBySlug(ctx, slug);
-  if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
-  if (pg.archivedAt !== null) {
-    throw new PlaygroundError(`Cannot request review on archived playground: ${slug}`, 409);
-  }
+  const cleanSlug = slug.toLowerCase();
+  return getRawDb().transaction(async (tx) => {
+    const [pg] = await tx
+      .select()
+      .from(playgrounds)
+      .where(and(eq(playgrounds.organizationId, ctx.orgId), eq(playgrounds.slug, cleanSlug)))
+      .for('update')
+      .limit(1);
 
-  const now = new Date();
-  const tdb = tenantDb(ctx);
+    if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
+    if (pg.archivedAt !== null) {
+      throw new PlaygroundError(`Cannot request review on archived playground: ${slug}`, 409);
+    }
 
-  // Cancel any older pending review on this playground before opening a new one.
-  await tdb.update(
-    playgroundReviews,
-    requireAnd(eq(playgroundReviews.playgroundId, pg.id), eq(playgroundReviews.status, 'pending')),
-    { status: 'cancelled', updatedAt: now },
-  );
+    const now = new Date();
 
-  const [review] = await tdb
-    .insert(playgroundReviews, {
-      playgroundId: pg.id,
-      version: pg.currentVersion,
-      prompt: prompt.trim(),
-      status: 'pending',
-    })
-    .returning();
+    // Cancel any older pending review on this playground before opening a new one.
+    await tx
+      .update(playgroundReviews)
+      .set({ status: 'cancelled', updatedAt: now })
+      .where(
+        and(
+          eq(playgroundReviews.playgroundId, pg.id),
+          eq(playgroundReviews.organizationId, ctx.orgId),
+          eq(playgroundReviews.status, 'pending'),
+        ),
+      );
 
-  if (!review) {
-    throw new PlaygroundError('Failed to create review request.', 400);
-  }
+    const [review] = await tx
+      .insert(playgroundReviews)
+      .values({
+        organizationId: ctx.orgId,
+        playgroundId: pg.id,
+        version: pg.currentVersion,
+        prompt: prompt.trim(),
+        status: 'pending',
+      })
+      .returning();
 
-  await tdb.update(playgrounds, eq(playgrounds.id, pg.id), { updatedAt: now });
-  return { playground: pg, review };
+    if (!review) {
+      throw new PlaygroundError('Failed to create review request.', 400);
+    }
+
+    const [updatedPg] = await tx
+      .update(playgrounds)
+      .set({ updatedAt: now })
+      .where(and(eq(playgrounds.id, pg.id), eq(playgrounds.organizationId, ctx.orgId)))
+      .returning();
+
+    return { playground: updatedPg ?? pg, review };
+  });
 }
 
 /**
@@ -798,87 +988,132 @@ export async function decidePlaygroundReview(
     readonly decidedByUserId: number;
   },
 ): Promise<SelectPlaygroundReview> {
-  const pg = await getPlaygroundBySlug(ctx, input.slug);
-  if (!pg) throw new PlaygroundError(`Playground not found: ${input.slug}`, 404);
-
-  const tdb = tenantDb(ctx);
-  let targetReview: SelectPlaygroundReview | null = null;
-
-  if (input.reviewId) {
-    const rows = await tdb
-      .select(
-        playgroundReviews,
-        and(eq(playgroundReviews.id, input.reviewId), eq(playgroundReviews.playgroundId, pg.id)),
-      )
-      .limit(1);
-    targetReview = asTenantRow(playgroundReviews, rows[0]);
-  } else {
-    // Look for latest pending review on currentVersion, or create an ad-hoc review record.
-    const rows = await tdb
-      .select(
-        playgroundReviews,
-        and(
-          eq(playgroundReviews.playgroundId, pg.id),
-          eq(playgroundReviews.version, pg.currentVersion),
-          eq(playgroundReviews.status, 'pending'),
-        ),
-      )
-      .orderBy(desc(playgroundReviews.createdAt))
-      .limit(1);
-    targetReview = asTenantRow(playgroundReviews, rows[0]);
+  if (input.reviewId !== undefined && !uuidSchema.safeParse(input.reviewId).success) {
+    throw new PlaygroundError('Invalid reviewId format.', 400);
   }
 
-  const now = new Date();
-  const cleanNote = input.note?.trim() || null;
+  const cleanSlug = input.slug.toLowerCase();
+  return getRawDb().transaction(async (tx) => {
+    const [pg] = await tx
+      .select()
+      .from(playgrounds)
+      .where(and(eq(playgrounds.organizationId, ctx.orgId), eq(playgrounds.slug, cleanSlug)))
+      .for('update')
+      .limit(1);
 
-  if (targetReview) {
-    if (targetReview.version !== pg.currentVersion) {
+    if (!pg) throw new PlaygroundError(`Playground not found: ${input.slug}`, 404);
+    if (pg.archivedAt !== null) {
       throw new PlaygroundError(
-        `Review is bound to v${targetReview.version}, but playground is now at v${pg.currentVersion}.`,
+        `Cannot decide review on archived playground: ${input.slug}`,
         409,
       );
     }
-    const [updated] = await tdb
-      .update(playgroundReviews, eq(playgroundReviews.id, targetReview.id), {
+
+    let targetReview: SelectPlaygroundReview | null = null;
+
+    if (input.reviewId !== undefined) {
+      const [found] = await tx
+        .select()
+        .from(playgroundReviews)
+        .where(
+          and(
+            eq(playgroundReviews.id, input.reviewId),
+            eq(playgroundReviews.organizationId, ctx.orgId),
+            eq(playgroundReviews.playgroundId, pg.id),
+          ),
+        )
+        .limit(1);
+      if (!found) {
+        throw new PlaygroundError(`Review not found: ${input.reviewId}`, 404);
+      }
+      targetReview = found;
+    } else {
+      // Look for latest pending review on currentVersion, or create an ad-hoc review record.
+      const [found] = await tx
+        .select()
+        .from(playgroundReviews)
+        .where(
+          and(
+            eq(playgroundReviews.organizationId, ctx.orgId),
+            eq(playgroundReviews.playgroundId, pg.id),
+            eq(playgroundReviews.version, pg.currentVersion),
+            eq(playgroundReviews.status, 'pending'),
+          ),
+        )
+        .orderBy(desc(playgroundReviews.createdAt))
+        .limit(1);
+      targetReview = found ?? null;
+    }
+
+    const now = new Date();
+    const cleanNote = input.note?.trim() || null;
+
+    if (targetReview) {
+      if (targetReview.status !== 'pending') {
+        throw new PlaygroundError(
+          `Review is already "${targetReview.status}" and cannot be decided again.`,
+          409,
+        );
+      }
+      if (targetReview.version !== pg.currentVersion) {
+        throw new PlaygroundError(
+          `Review is bound to v${targetReview.version}, but playground is now at v${pg.currentVersion}.`,
+          409,
+        );
+      }
+      const [updated] = await tx
+        .update(playgroundReviews)
+        .set({
+          status: input.decision,
+          decisionNote: cleanNote,
+          decidedByUserId: input.decidedByUserId,
+          decidedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(playgroundReviews.id, targetReview.id),
+            eq(playgroundReviews.organizationId, ctx.orgId),
+          ),
+        )
+        .returning();
+      if (!updated) throw new PlaygroundError('Failed to update review.', 400);
+      return updated;
+    }
+
+    // Direct human review without prior agent request_review call.
+    const [created] = await tx
+      .insert(playgroundReviews)
+      .values({
+        organizationId: ctx.orgId,
+        playgroundId: pg.id,
+        version: pg.currentVersion,
+        prompt: '',
         status: input.decision,
         decisionNote: cleanNote,
         decidedByUserId: input.decidedByUserId,
         decidedAt: now,
-        updatedAt: now,
       })
       .returning();
-    if (!updated) throw new PlaygroundError('Failed to update review.', 400);
-    return updated;
-  }
-
-  // Direct human review without prior agent request_review call.
-  const [created] = await tdb
-    .insert(playgroundReviews, {
-      playgroundId: pg.id,
-      version: pg.currentVersion,
-      prompt: '',
-      status: input.decision,
-      decisionNote: cleanNote,
-      decidedByUserId: input.decidedByUserId,
-      decidedAt: now,
-    })
-    .returning();
-  if (!created) throw new PlaygroundError('Failed to record review decision.', 400);
-  return created;
+    if (!created) throw new PlaygroundError('Failed to record review decision.', 400);
+    return created;
+  });
 }
 
 export async function getReviewById(
   ctx: TenantCtx,
   reviewId: string,
 ): Promise<{ review: SelectPlaygroundReview; playground: SelectPlayground } | null> {
+  if (!uuidSchema.safeParse(reviewId).success) {
+    return null;
+  }
+
   const tdb = tenantDb(ctx);
   const rows = await tdb.select(playgroundReviews, eq(playgroundReviews.id, reviewId)).limit(1);
   const review = asTenantRow(playgroundReviews, rows[0]);
   if (!review) return null;
 
-  const pgRows = await tdb
-    .select(playgrounds, eq(playgrounds.id, review.playgroundId))
-    .limit(1);
+  const pgRows = await tdb.select(playgrounds, eq(playgrounds.id, review.playgroundId)).limit(1);
   const playground = asTenantRow(playgrounds, pgRows[0]);
   if (!playground) return null;
   return { review, playground };
@@ -888,6 +1123,10 @@ export async function cancelReviewById(
   ctx: TenantCtx,
   reviewId: string,
 ): Promise<SelectPlaygroundReview | null> {
+  if (!uuidSchema.safeParse(reviewId).success) {
+    return null;
+  }
+
   const tdb = tenantDb(ctx);
   const rows = await tdb.select(playgroundReviews, eq(playgroundReviews.id, reviewId)).limit(1);
   const review = asTenantRow(playgroundReviews, rows[0]);
@@ -926,11 +1165,32 @@ export async function addPlaygroundComment(
     throw new PlaygroundError('Comment body exceeds 10,000 characters.', 400);
   }
 
+  const reviewId = input.reviewId && input.reviewId.trim() !== '' ? input.reviewId.trim() : null;
+  if (reviewId !== null) {
+    if (!uuidSchema.safeParse(reviewId).success) {
+      throw new PlaygroundError('Invalid reviewId format.', 400);
+    }
+    const [ownedReview] = await getRawDb()
+      .select({ id: playgroundReviews.id })
+      .from(playgroundReviews)
+      .where(
+        and(
+          eq(playgroundReviews.id, reviewId),
+          eq(playgroundReviews.organizationId, ctx.orgId),
+          eq(playgroundReviews.playgroundId, pg.id),
+        ),
+      )
+      .limit(1);
+    if (!ownedReview) {
+      throw new PlaygroundError(`Review not found for playground: ${reviewId}`, 404);
+    }
+  }
+
   const tdb = tenantDb(ctx);
   const [comment] = await tdb
     .insert(playgroundComments, {
       playgroundId: pg.id,
-      reviewId: input.reviewId ?? null,
+      reviewId,
       version: input.version ?? pg.currentVersion,
       authorType: input.authorType,
       authorName: input.authorName.trim() || (input.authorType === 'human' ? 'Reviewer' : 'Agent'),
@@ -949,6 +1209,10 @@ export async function resolvePlaygroundComment(
   commentId: string,
   resolved: boolean,
 ): Promise<SelectPlaygroundComment> {
+  if (!uuidSchema.safeParse(commentId).success) {
+    throw new PlaygroundError('Invalid commentId format.', 400);
+  }
+
   const pg = await getPlaygroundBySlug(ctx, slug);
   if (!pg) throw new PlaygroundError(`Playground not found: ${slug}`, 404);
 
@@ -1108,13 +1372,17 @@ export async function sweepExpiredAndPurgeArchived(): Promise<{
     )
     .returning({ id: playgrounds.id });
 
-  // Cancel any pending reviews on newly archived playgrounds.
-  for (const row of archived) {
+  // Cancel pending reviews on newly archived playgrounds in a single bulk UPDATE.
+  if (archived.length > 0) {
+    const archivedIds = archived.map((row) => row.id);
     await getRawDb()
       .update(playgroundReviews)
       .set({ status: 'cancelled', updatedAt: now })
       .where(
-        and(eq(playgroundReviews.playgroundId, row.id), eq(playgroundReviews.status, 'pending')),
+        and(
+          inArray(playgroundReviews.playgroundId, archivedIds),
+          eq(playgroundReviews.status, 'pending'),
+        ),
       );
   }
 
@@ -1123,26 +1391,21 @@ export async function sweepExpiredAndPurgeArchived(): Promise<{
   const purgeCutoff = new Date(
     now.getTime() - CONFIG.daedalus.archivePurgeDays * 24 * 60 * 60 * 1000,
   );
-  const oldArchived = await getRawDb()
+  const expiredArchivedSubquery = getRawDb()
     .select({ id: playgrounds.id })
     .from(playgrounds)
     .where(and(isNotNull(playgrounds.archivedAt), lt(playgrounds.archivedAt, purgeCutoff)));
 
-  let purgedRevisions = 0;
-  for (const row of oldArchived) {
-    const purged = await getRawDb()
-      .update(playgroundRevisions)
-      .set({ html: '', sizeBytes: 0, purgedAt: now })
-      .where(
-        and(
-          eq(playgroundRevisions.playgroundId, row.id),
-          isNull(playgroundRevisions.purgedAt),
-          sql`length(${playgroundRevisions.html}) > 0`,
-        ),
-      )
-      .returning({ id: playgroundRevisions.id });
-    purgedRevisions += purged.length;
-  }
+  const purged = await getRawDb()
+    .update(playgroundRevisions)
+    .set({ html: '', sizeBytes: 0, purgedAt: now })
+    .where(
+      and(
+        inArray(playgroundRevisions.playgroundId, expiredArchivedSubquery),
+        isNull(playgroundRevisions.purgedAt),
+      ),
+    )
+    .returning({ id: playgroundRevisions.id });
 
-  return { archivedCount: archived.length, purgedRevisions };
+  return { archivedCount: archived.length, purgedRevisions: purged.length };
 }

@@ -1,5 +1,11 @@
-import { useRouteError, isRouteErrorResponse } from 'react-router';
+import { Link, isRouteErrorResponse, useParams, useRouteError } from 'react-router';
+import { z } from 'zod';
 import { reportError } from '#app/lib/report-error';
+
+const errorDataMessageSchema = z.union([
+  z.string().min(1),
+  z.object({ message: z.string().min(1) }).transform((d) => d.message),
+]);
 
 /**
  * Generic route error boundary component.
@@ -8,16 +14,29 @@ import { reportError } from '#app/lib/report-error';
  */
 export function RouteErrorBoundary() {
   const error = useRouteError();
+  const params = useParams();
+  const orgSlug = params['orgSlug'];
+  const backTo = orgSlug ? `/org/${orgSlug}/playgrounds` : '/dashboard';
+  const backLabel = orgSlug ? 'Back to Playgrounds' : 'Back to Dashboard';
 
   if (isRouteErrorResponse(error)) {
+    const parsedMessage = errorDataMessageSchema.safeParse(error.data);
+    const detail = parsedMessage.success
+      ? parsedMessage.data
+      : 'An error occurred while loading this page.';
+
     return (
       <div className="p-6">
         <h1 className="text-2xl font-bold text-red-600 dark:text-red-400">
           {error.status} {error.statusText}
         </h1>
-        <p className="mt-2 text-zinc-600 dark:text-zinc-400">
-          {error.data?.message || 'An error occurred while loading this page.'}
-        </p>
+        <p className="mt-2 text-zinc-600 dark:text-zinc-400">{detail}</p>
+        <Link
+          to={backTo}
+          className="mt-4 inline-block text-sm font-medium text-blue-600 hover:underline dark:text-blue-400"
+        >
+          &larr; {backLabel}
+        </Link>
       </div>
     );
   }
@@ -32,11 +51,17 @@ export function RouteErrorBoundary() {
       <p className="mt-2 text-zinc-600 dark:text-zinc-400">
         An unexpected error occurred while loading this page.
       </p>
-      {error instanceof Error && (
+      {import.meta.env.DEV && error instanceof Error && (
         <pre className="mt-4 overflow-auto rounded bg-zinc-100 p-4 text-sm dark:bg-zinc-800">
           {error.message}
         </pre>
       )}
+      <Link
+        to={backTo}
+        className="mt-4 inline-block text-sm font-medium text-blue-600 hover:underline dark:text-blue-400"
+      >
+        &larr; {backLabel}
+      </Link>
     </div>
   );
 }

@@ -1,7 +1,8 @@
 /**
  * Daedalus MCP tool registry and 2025-11-25 Tasks store.
  *
- * Exposes 10 focused tools over `POST /api/mcp` and `bun run mcp`:
+ * Exposes 11 focused tools over `POST /api/mcp` and `bun run mcp`:
+ * - get_guide (read-only operational playbook for MCP-only clients)
  * - whoami
  * - publish_playground (upsert static single-file HTML)
  * - register_live_app (upsert IP-literal fleet dev server)
@@ -136,6 +137,53 @@ function reviewToTaskRecord(
 }
 
 const defineTool = createMcpToolDefiner<ApiKeyAuth>();
+
+const DAEDALUS_GUIDES = {
+  overview: [
+    'Daedalus is the central playground store and live-preview hub across your fleet.',
+    '- Static previews: call publish_playground with self-contained single-file HTML. Pass the same slug on updates to bump v1 -> v2.',
+    '- Large HTML (>100 KB): write to disk and POST raw text/html to /api/v1/playgrounds/<slug>/html with Authorization: Bearer $DAEDALUS_API_KEY.',
+    '- Live web servers: bind to your Tailscale IP (tailscale ip -4) and call register_live_app with a literal IP targetUrl (http://100.64.x.x:<port>).',
+    '- Reviews: call request_review(slug, prompt), share viewUrl with the user, then read verdicts/comments with get_feedback(slug).',
+    '- Cleanup: call archive_playground(slug) when finished (permanently retires the slug).',
+  ].join('\n'),
+  'static-html': [
+    'Static HTML Playgrounds:',
+    '- Must be self-contained single-file HTML (inline CSS and JS, responsive for mobile and desktop, max 2 MiB).',
+    '- Always reuse the same slug when iterating so revisions stay in one history and stale pending reviews cancel automatically.',
+    '- Identical HTML is deduplicated by SHA-256 without bumping the version.',
+    '- Static previews render on their own isolated subdomain (<slug>.<preview-domain>) inside a sandboxed iframe without top-level navigation.',
+  ].join('\n'),
+  'live-server': [
+    'Live Web Servers (Proxy + Registry):',
+    '- Start the dev server on your host bound to its Tailscale IP (never 0.0.0.0 unless required).',
+    '- Call register_live_app with a literal Tailscale IP targetUrl (100.64.0.0/10 or fd7a:115c:a1e0::/48; 127.0.0.1 in local dev). DNS hostnames are rejected.',
+    '- Include sourceMachine and stopHint so the operator knows where the process runs.',
+    '- Daedalus proxies HTTP and WebSockets (Vite HMR) behind <slug>.<preview-domain>.',
+  ].join('\n'),
+  'review-loop': [
+    'Human-to-Agent Review Loop:',
+    '- Call request_review(slug, prompt) bound to currentVersion. Clients supporting 2025-11-25 MCP Tasks can pass params.task to poll tasks/get and tasks/result automatically.',
+    '- Share viewUrl with the operator so they can toggle viewports, leave comments, and click Approve or Request Changes.',
+    '- Call get_feedback(slug) to inspect reviewStatus, decisionNote, and comments (including viewport tags).',
+    '- Reply with add_comment(slug, body) and mark addressed items via resolve_comment(slug, commentId, true).',
+    '- Only authenticated human reviewers in the browser can approve or request changes.',
+  ].join('\n'),
+} satisfies Record<string, string>;
+
+const getGuideTool = defineTool({
+  name: 'get_guide',
+  title: 'Read Daedalus usage guide',
+  description:
+    'Return the Daedalus operational guide for publishing HTML playgrounds, registering live dev servers, and running the human review loop.',
+  inputSchema: z.object({
+    topic: z.enum(['overview', 'static-html', 'live-server', 'review-loop']).default('overview'),
+  }),
+  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  async handler(input) {
+    return DAEDALUS_GUIDES[input.topic];
+  },
+});
 
 const whoamiTool = defineTool({
   name: 'whoami',
@@ -553,10 +601,16 @@ export function createDaedalusMcpServer(): McpServer<ApiKeyAuth> {
   return createMcpServer({
     name: 'daedalus',
     version: '0.1.0',
-    instructions:
-      'Daedalus Playground & Live-Preview Hub MCP server. Publish single-file HTML playgrounds with publish_playground, register fleet dev servers with register_live_app, open version-bound reviews with request_review, and read human feedback with get_feedback.',
+    instructions: [
+      'Daedalus Playground & Live-Preview Hub MCP server.',
+      '1) Static HTML previews: call publish_playground(title, html, slug?). Reuse the same slug when updating so versions increment (v1 -> v2) under one URL. For HTML >100 KB, upload via POST /api/v1/playgrounds/<slug>/html.',
+      '2) Live web servers: call register_live_app(title, targetUrl, slug?) using a literal Tailscale IP (http://100.64.x.x:<port>; 127.0.0.1 in local dev). DNS hostnames are rejected.',
+      '3) Feedback loop: call request_review(slug, prompt) and share viewUrl with the user. Read verdicts/comments with get_feedback(slug), reply with add_comment, and resolve addressed items with resolve_comment.',
+      '4) Cleanup: call archive_playground(slug) to retire a playground or stop proxying a live app. Call get_guide(topic?) for detailed rules.',
+    ].join('\n'),
     tools: [
       whoamiTool,
+      getGuideTool,
       publishPlaygroundTool,
       registerLiveAppTool,
       listPlaygroundsTool,

@@ -3,7 +3,14 @@ import express from 'express';
 import compression from 'compression';
 import { createServerLogger } from '@sprqvntrs/logger/server';
 import { createHttpLogger } from '@sprqvntrs/logger/http';
-import { initializeWorkflows, stopOrchestrator } from '#app/services/workflows.server';
+import {
+  getOrchestrator,
+  initializeWorkflows,
+  startWorkflowWorker,
+  stopOrchestrator,
+  stopWorkflowWorker,
+} from '#app/services/workflows.server';
+import { registerScheduledTasks } from '#app/scheduled-tasks';
 import { closePool, poolInitialized } from '#drizzle/db';
 import { reportError } from '#app/lib/report-error';
 import { apiJsonMiddleware } from '#app/lib/api-middleware.server';
@@ -106,6 +113,13 @@ app.use(express.static('build/client', { maxAge: '1h' }));
 await poolInitialized;
 await initializeWorkflows();
 
+const runInProcessWorker = process.env.RUN_WORKER === 'true';
+if (runInProcessWorker) {
+  await registerScheduledTasks(getOrchestrator().getBoss());
+  await startWorkflowWorker();
+  logger.info('In-process scheduled task worker started (RUN_WORKER=true)');
+}
+
 app.all('{*splat}', remixHandler);
 
 function resolveListenHost(env: NodeJS.ProcessEnv): string | undefined {
@@ -162,7 +176,11 @@ async function gracefulShutdown(signal: string) {
     clearTimeout(drainTimer);
     drainTimer = undefined;
 
-    await stopOrchestrator();
+    if (runInProcessWorker) {
+      await stopWorkflowWorker();
+    } else {
+      await stopOrchestrator();
+    }
 
     if (viteDevServer) {
       await viteDevServer.close();

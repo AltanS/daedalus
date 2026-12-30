@@ -1,13 +1,16 @@
+# syntax=docker/dockerfile:1.7
 FROM oven/bun:1 AS base
 WORKDIR /app
 
 FROM base AS development-dependencies-env
 COPY package.json bun.lock bunfig.toml ./
-RUN bun install --frozen-lockfile
+RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
+    bun install --frozen-lockfile
 
 FROM base AS production-dependencies-env
 COPY package.json bun.lock bunfig.toml ./
-RUN bun install --production --frozen-lockfile
+RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
+    bun install --production --frozen-lockfile
 
 FROM base AS build-env
 COPY . .

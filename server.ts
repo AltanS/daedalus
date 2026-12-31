@@ -57,6 +57,17 @@ app.disable('x-powered-by');
 
 // 1. Strict Host allowlist + subdomain preview dispatcher MUST run FIRST,
 //    before compression(), Vite dev middleware, static assets, or hub routes.
+// Allow loopback container HEALTHCHECK probes before strict Host allowlist routing.
+app.get('/healthcheck', (req, res, next) => {
+  const rawHost = (req.headers.host ?? '').trim().toLowerCase();
+  const host = rawHost.startsWith('[') ? rawHost.replace(/\]:\d+$/, ']') : rawHost.replace(/:\d+$/, '');
+  if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]') {
+    res.status(200).type('text/plain').send('OK');
+    return;
+  }
+  next();
+});
+
 app.use(createHostAndPreviewMiddleware());
 
 // 2. Hub-only middleware

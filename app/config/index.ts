@@ -114,6 +114,8 @@ export const CONFIG = {
     name: optionalEnv('DB_NAME', 'daedalus'),
     ssl: optionalBoolEnv('DB_SSL', false),
     get url() {
+      const explicit = process.env.DATABASE_URL?.trim();
+      if (explicit) return explicit;
       const user = encodeURIComponent(this.user);
       const password = encodeURIComponent(this.password);
       return `postgres://${user}:${password}@${this.host}:${this.port}/${this.name}`;

@@ -2,18 +2,20 @@
 import bcrypt from 'bcryptjs';
 import { eq } from 'drizzle-orm';
 import { users, organizations, organizationMembers } from './schema';
-import { db, client } from './db';
+import { db, closePool } from './db';
 
 const SEED_PASSWORD = 'password';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
-const SEED_USERS = [
-  {
-    email: process.env.SUPERADMIN_EMAIL || 'superadmin@example.com',
-    name: 'Super Admin',
-    role: 'admin' as const,
-    isSuperadmin: true,
-    orgRole: 'owner' as const,
-  },
+const SUPERADMIN_SEED = {
+  email: process.env.SUPERADMIN_EMAIL?.trim() || 'superadmin@example.com',
+  name: 'Super Admin',
+  role: 'admin' as const,
+  isSuperadmin: true,
+  orgRole: 'owner' as const,
+};
+
+const DEV_ONLY_USERS = [
   {
     email: 'orgowner@example.com',
     name: 'Org Owner',
@@ -47,13 +49,14 @@ const SEED_USERS = [
 async function main() {
   try {
     console.log('Seeding Daedalus database...');
-    const passwordHash = await bcrypt.hash(process.env.SUPERADMIN_PASSWORD || SEED_PASSWORD, 10);
+    const defaultOrgSlug = process.env.DEFAULT_ORG_SLUG?.trim() || 'default';
+    const defaultOrgName = process.env.DEFAULT_ORG_NAME?.trim() || 'Default Organization';
 
     const [org] = await db
       .insert(organizations)
       .values({
-        name: 'Default Organization',
-        slug: 'default',
+        name: defaultOrgName,
+        slug: defaultOrgSlug,
       })
       .onConflictDoNothing()
       .returning();
@@ -62,15 +65,24 @@ async function main() {
       org?.id ??
       (
         await db.query.organizations.findFirst({
-          where: eq(organizations.slug, 'default'),
+          where: eq(organizations.slug, defaultOrgSlug),
         })
       )?.id;
 
     if (!orgId) {
-      throw new Error('Failed to create or find default organization');
+      throw new Error(`Failed to create or find default organization (${defaultOrgSlug})`);
     }
 
-    for (const seedUser of SEED_USERS) {
+    const explicitPassword = process.env.SUPERADMIN_PASSWORD?.trim();
+    if (IS_PRODUCTION && !explicitPassword) {
+      console.log('Production seed: SUPERADMIN_PASSWORD not set, skipping user creation.');
+      return;
+    }
+
+    const passwordHash = await bcrypt.hash(explicitPassword || SEED_PASSWORD, 10);
+    const seedUsers = IS_PRODUCTION ? [SUPERADMIN_SEED] : [SUPERADMIN_SEED, ...DEV_ONLY_USERS];
+
+    for (const seedUser of seedUsers) {
       const [created] = await db
         .insert(users)
         .values({
@@ -113,7 +125,7 @@ async function main() {
     console.error('Error seeding database:', error);
     process.exitCode = 1;
   } finally {
-    await client.end();
+    await closePool();
   }
 }
 

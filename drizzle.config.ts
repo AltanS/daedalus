@@ -1,33 +1,36 @@
-import type { Config } from "drizzle-kit";
+import type { Config } from 'drizzle-kit';
 
-// Check for required environment variables
-const requiredEnvVars = {
-  DB_HOST: process.env.DB_HOST,
-  DB_USER: process.env.DB_USER,
-  DB_PASSWORD: process.env.DB_PASSWORD,
-  DB_NAME: process.env.DB_NAME,
-};
+function resolveDatabaseUrl(): string {
+  const explicit = process.env.DATABASE_URL?.trim();
+  if (explicit) return explicit;
 
-const missingVars = Object.entries(requiredEnvVars)
-  .filter(([, value]) => !value)
-  .map(([key]) => key);
+  const requiredEnvVars = {
+    DB_HOST: process.env.DB_HOST,
+    DB_USER: process.env.DB_USER,
+    DB_PASSWORD: process.env.DB_PASSWORD,
+    DB_NAME: process.env.DB_NAME,
+  };
 
-if (missingVars.length > 0) {
-  throw new Error(
-    `Missing environment variables: ${missingVars.join(", ")}`,
-  );
+  const missingVars = Object.entries(requiredEnvVars)
+    .filter(([, value]) => !value)
+    .map(([key]) => key);
+
+  if (missingVars.length > 0) {
+    throw new Error(
+      `Missing DATABASE_URL or database environment variables: ${missingVars.join(', ')}`,
+    );
+  }
+
+  const port = process.env.DB_PORT || '5432';
+  const ssl = process.env.DB_SSL === 'true' ? '?sslmode=require' : '';
+  return `postgres://${encodeURIComponent(requiredEnvVars.DB_USER!)}:${encodeURIComponent(requiredEnvVars.DB_PASSWORD!)}@${requiredEnvVars.DB_HOST!}:${port}/${requiredEnvVars.DB_NAME!}${ssl}`;
 }
 
 export default {
-  dialect: "postgresql",
-  schema: "./drizzle/schema.ts",
-  out: "./drizzle/migrations",
+  dialect: 'postgresql',
+  schema: './drizzle/schema.ts',
+  out: './drizzle/migrations',
   dbCredentials: {
-    host: process.env.DB_HOST!,
-    port: parseInt(process.env.DB_PORT || "5432"),
-    user: process.env.DB_USER!,
-    password: process.env.DB_PASSWORD!,
-    database: process.env.DB_NAME!,
-    ssl: process.env.DB_SSL === "true",
+    url: resolveDatabaseUrl(),
   },
 } satisfies Config;
